@@ -35,9 +35,9 @@ class FrameConfig:
 	steps: int | None = None       # default depends on the backend
 	guidance: float | None = None
 	tiny_vae: str | None = None    # "encoder": tiny VAE encodes frames; "both": decodes too (faster, but drifts colour in feedback)
-	denoise: float = 0.5           # img2img strength: how much of each frame is re-generated
+	denoise: float = 0.4           # img2img strength: how much of each frame is re-generated
 	first_denoise: float = 1.0     # same, for the first frame (nothing to feed back yet)
-	feedthrough: float = 0.0       # share of the raw input in the init image; the rest is feedback
+	feedthrough: float = 0.2       # share of the raw input in the init image; the rest is feedback
 	motion_estimator: str = "dis"
 	motion_alpha: float = 0.0      # temporal flow smoothing
 	motion_sigma: float = 0.0      # spatial flow smoothing
@@ -46,9 +46,9 @@ class FrameConfig:
 	ip_adapter: float = 0.0        # > 0: also feed the warped previous output in as an image prompt
 	reference: float = 0.0         # sdxl: shared self-attention with the previous output, at this strength
 	reference_warp: bool = True    # ... motion-compensated (True) or as it was (False)
-	reference_input: float = 0.0   # sdxl: shared self-attention with the current input frame
+	reference_input: float | None = None  # sdxl: shared self-attention with the current input frame (default 0.5; 0 elsewhere)
 	reference_adain: float = 0.0   # 0..1, match feature statistics to the first reference (holds colour)
-	flow_remap: float = 0.0        # sdxl, experimental: 0..1, move the output by its own objects' input motion
+	flow_remap: float = 0.0        # experimental: 0..1, move the output by the input motion of what it shows (depth correspondence)
 	color_fix: float = 0.0         # pull each output's colours toward the first output
 	noise: str = "warp"            # warp: one noise field carried along the motion; fixed; random
 	seed: int | None = None
@@ -71,8 +71,8 @@ class FrameConfig:
 		common.apply_preset(self, FAST[self.backend], backends.DEFAULTS[self.backend])
 		if self.tiny_vae not in (None, "encoder", "both"):
 			raise ValueError(f"tiny_vae must be encoder or both, got {self.tiny_vae!r}")
-		if self.backend != "sdxl" and (self.reference or self.reference_input or self.flow_remap or self.ip_adapter):
-			raise ValueError("reference, reference_input, flow_remap and ip_adapter need the sdxl backend")
+		if self.backend != "sdxl" and (self.reference or self.reference_input or self.ip_adapter):
+			raise ValueError("reference, reference_input and ip_adapter need the sdxl backend")
 		if self.noise not in ("warp", "fixed", "random"):
 			raise ValueError(f"noise must be warp, fixed or random, got {self.noise!r}")
 
@@ -80,6 +80,15 @@ class FrameConfig:
 def confidence(spread, scale):
 	''' 0..1 per coarse token: near 1 where attention was concentrated within about one token. '''
 	return np.exp(-(spread * scale / 64.0) ** 2)
+
+
+def depth_correspondence(depth, estimate, output, frame):
+	''' where each pixel of `output` shows what `frame` shows, and how sure (see
+	motion.correspondence): optical flow between the two images' depth maps, each stretched to
+	its own range, since depth looks alike across a restyle where colour and texture do not. '''
+	maps = [np.repeat(cv2.normalize(d, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)[..., None], 3, axis=2)
+		for d in depth.predict([output, frame])]
+	return motion.correspondence(estimate, *maps)
 
 
 def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=None, on_preview=None):
@@ -99,6 +108,7 @@ def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=No
 	backend = backend or backends.create(cfg)
 	backend.visualize = frozenset(show.names) if show.active else frozenset()
 	control_fn = control_fn or controls.create_control(cfg.control)
+	depth = controls.depth_model(control_fn) if cfg.flow_remap > 0 else None
 	compensate = motion.MotionCompensator(cfg.motion_estimator, cfg.motion_alpha, cfg.motion_sigma, cfg.occlusion)
 	scale = getattr(backend, "latent_scale", 8)
 	field = None if cfg.noise == "random" else motion.NoiseField(
@@ -109,6 +119,7 @@ def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=No
 
 	total = max(1, int((cfg.duration or info.duration) * fps))
 	prev_input = prev_output = first_output = None
+	source = None   # with flow remap: (where each pixel of the previous output is in the previous input, confidence)
 	if work.done:
 		prev_output = work.load(work.done - 1)
 		first_output = work.load(0)
@@ -128,11 +139,7 @@ def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=No
 			init = frame
 			denoise = cfg.first_denoise
 		else:
-			correspondence = getattr(backend, "correspondence", None)
-			remap = None
-			if cfg.flow_remap > 0 and correspondence is not None:
-				corr, spread = correspondence
-				remap = (corr * scale, cfg.flow_remap * confidence(spread, scale))
+			remap = None if source is None else (source[0], cfg.flow_remap * source[1])
 			feedback, occluded = compensate(prev_input, frame, prev_output, remap=remap)
 			warped = feedback
 			if cfg.noise == "warp":
@@ -157,13 +164,18 @@ def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=No
 		else:
 			output = controls.match_color(output, first_output, cfg.color_fix)
 		output = chains["output"](output, **position)
+		if depth is not None:
+			source = depth_correspondence(depth, compensate.estimate, output, frame)
 
 		work.save(index, output)
 		work.commit(index + 1)
 		if show.active:
-			corr, spread = getattr(backend, "correspondence", None) or (None, None)
-			corr = None if corr is None else corr * scale
-			conf = None if spread is None else confidence(spread, scale)
+			if depth is not None:
+				corr, conf = source
+			else:
+				corr, spread = getattr(backend, "correspondence", None) or (None, None)
+				corr = None if corr is None else corr * scale
+				conf = None if spread is None else confidence(spread, scale)
 			flow = compensate.output_flow if feedback is not None else None
 			attention = getattr(backend, "attention", None)
 			show(input=frame, control=control, flow=flow, vectors=None if flow is None else (prev_input, flow),

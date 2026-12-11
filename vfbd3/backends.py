@@ -32,11 +32,13 @@ SD3_CONTROLNETS = {
 }
 
 DEFAULTS = {
-	"sdxl": dict(model="stabilityai/stable-diffusion-xl-base-1.0", controlnet="xinsir/controlnet-union-sdxl-1.0", steps=25, guidance=7.5),
+	"sdxl": dict(model="stabilityai/stable-diffusion-xl-base-1.0", controlnet="xinsir/controlnet-union-sdxl-1.0", steps=25, guidance=7.5,
+		reference_input=0.5),
 	# FLUX.1-dev is guidance-distilled: `guidance` is its embedded guidance, there is no CFG pass
 	"flux": dict(model="black-forest-labs/FLUX.1-dev", controlnet="Shakker-Labs/FLUX.1-dev-ControlNet-Union-Pro-2.0",
-		transformer="https://huggingface.co/city96/FLUX.1-dev-gguf/blob/main/flux1-dev-Q4_K_S.gguf", steps=20, guidance=3.5),
-	"sd3": dict(model="stabilityai/stable-diffusion-3-medium-diffusers", steps=28, guidance=7.0),
+		transformer="https://huggingface.co/city96/FLUX.1-dev-gguf/blob/main/flux1-dev-Q4_K_S.gguf", steps=20, guidance=3.5,
+		reference_input=0.0),
+	"sd3": dict(model="stabilityai/stable-diffusion-3-medium-diffusers", steps=28, guidance=7.0, reference_input=0.0),
 }
 
 # few-step setups: a distillation LoRA (or distilled checkpoint) with the scheduler it expects and
@@ -235,12 +237,14 @@ class SDXLBackend(Backend):
 
 	@property
 	def wants_correspondence(self):
-		return self.cfg.flow_remap > 0 or bool(self.visualize & set(previews.ATTENTION))
+		''' for the preview panels only, which show the depth correspondence instead when flow
+		remap is on. '''
+		return self.cfg.flow_remap <= 0 and bool(self.visualize & set(previews.ATTENTION))
 
 	def references(self, params, images):
 		''' ([(latents, strength)], [name]) for shared attention: the previous output first (it
-		also drives AdaIN), the current input last (it also gives the correspondence, for flow
-		remap and the preview, which add it even at strength 0). '''
+		also drives AdaIN), the current input last (it also gives the correspondence for the
+		preview, which adds it even at strength 0). '''
 		cfg, refs, names = self.cfg, [], []
 		previous = images.get("feedback" if cfg.reference_warp else "previous")
 		if cfg.reference > 0 and previous is not None:

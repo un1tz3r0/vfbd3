@@ -135,6 +135,9 @@ def test_fast_presets_fill_only_unset_fields():
 	assert frame.FrameConfig(prompt="x", backend="sd3").controlnet is None
 	with pytest.raises(ValueError):
 		frame.FrameConfig(prompt="x", backend="flux", reference=1.0)
+	# input reference attention is on by default where it exists; flow remap no longer needs sdxl
+	assert frame.FrameConfig(prompt="x").reference_input == 0.5
+	assert frame.FrameConfig(prompt="x", backend="flux", flow_remap=1.0).reference_input == 0.0
 	assert frame.FrameConfig(prompt="x", fast="turbo").model == "stabilityai/sdxl-turbo"
 	cfg = vace.VaceConfig(prompt="x", fast="selfforcing")
 	assert (cfg.steps, cfg.guidance, cfg.flow_shift, len(cfg.lora)) == (4, 1.0, 5.0, 1)
@@ -147,7 +150,7 @@ def test_remap_flow_moves_output_with_its_source():
 	forward = np.zeros((40, 80, 2), np.float32)
 	forward[:, 40:, 0] = 5                          # the input's right half moves 5 px right
 	ys, xs = np.mgrid[0:40, 0:80].astype(np.float32)
-	corr = np.dstack([np.minimum(xs + 20, 79), ys])  # the output shows the input 20 px further right
+	corr = np.dstack([np.minimum(xs + 20, 79), ys]) + 0.5  # the output shows the input 20 px further right
 	flow = motion.remap_flow(-forward, forward, corr, np.ones((40, 80), np.float32))
 	assert np.allclose(flow[:, 25:35, 0], -5, atol=0.5)     # sourced from x 45..55: moving
 	assert np.allclose(flow[:, :15, 0], 0, atol=0.5)        # sourced from x 20..35: still
@@ -206,7 +209,41 @@ def test_preview_vectors_and_shares():
 	still = np.stack([(xs + 0.5) * 16, (ys + 0.5) * 16], -1).astype(np.float32)
 	tile = preview.render("correspondence", preview.Vectors(source, dest, still, np.zeros((3, 4))), (128, 96))
 	assert (tile != blend).any()
-	shares = np.zeros((3, 4, 3), np.float32)
-	shares[..., 2] = 1
+	# attention split, shown relative to the frame's average split: the left half leans to the
+	# input and the right half to the frame itself, in full colour however slight the lean
+	shares = np.full((3, 4, 3), (0.5, 0.4, 0.1), np.float32)
+	shares[:, :2] += (-0.01, 0, 0.01)
+	shares[:, 2:] += (0.01, 0, -0.01)
 	tile = preview.render("attention_split", preview.Shares(shares, ("self", "previous", "input")), (128, 96))
-	assert tuple(tile[48, 64]) == preview.SHARE_COLORS["input"]
+	assert np.allclose(tile[48, 16], preview.SHARE_COLORS["input"], atol=2) and np.allclose(tile[48, 112], preview.SHARE_COLORS["self"], atol=2)
+	# an even split everywhere: grey, nothing leans
+	tile = preview.render("attention_split", preview.Shares(np.full((3, 4, 3), 1 / 3, np.float32), ("self", "previous", "input")), (128, 96))
+	assert tuple(tile[48, 64]) == (64, 64, 64)
+
+
+def test_preview_stretches_faint_masks():
+	from vfbd3 import preview
+	# a tiny range is still stretched to full contrast
+	tiny = np.linspace(0, 1e-9, 64, dtype=np.float32).reshape(8, 8)
+	image, lo, hi, log = preview.stretch(tiny)
+	assert image.min() == 0 and image.max() == pytest.approx(1) and not log
+	# positive values over many decades go on a log scale, so the faint ones are not all black
+	decades = np.logspace(-28, -13, 64).reshape(8, 8)
+	image, lo, hi, log = preview.stretch(decades)
+	assert log and np.median(image) == pytest.approx(0.5, abs=0.05)
+	tile = preview.render("confidence", decades, (64, 48))
+	assert tile[:40].mean() > 60
+	# flat values are only clipped
+	assert preview.stretch(np.full((4, 4), 0.25))[0].max() == 0.25
+
+
+def test_correspondence_finds_a_shift_and_its_confidence():
+	rng = np.random.default_rng(0)
+	a = cv2.GaussianBlur(rng.integers(0, 255, (64, 96, 3), dtype=np.uint8), (0, 0), 2)
+	b = np.roll(a, 3, axis=1)                      # b shows a 3 px further right
+	corr, conf = motion.correspondence(motion.DISFlow(), a, b)
+	ys, xs = np.mgrid[0:64, 0:96] + 0.5
+	inner = (slice(10, -10), slice(10, -10))
+	assert np.median(corr[inner][..., 0] - xs[inner]) == pytest.approx(3, abs=0.5)
+	assert np.median(corr[inner][..., 1] - ys[inner]) == pytest.approx(0, abs=0.5)
+	assert conf.shape == (64, 96) and np.median(conf[inner]) > 0.5

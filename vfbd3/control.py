@@ -33,8 +33,8 @@ class DepthControl:
 		self.range_smoothing = range_smoothing
 		self.lo = self.hi = None
 
-	def maps(self, frames):
-		''' float depth maps in 0..1 (near = 1), at the frames' size. '''
+	def predict(self, frames):
+		''' the model's raw float depth maps (larger = nearer), at the frames' size. Keeps no state. '''
 		torch = self.torch
 		out = []
 		for i in range(0, len(frames), self.batch_size):
@@ -47,14 +47,20 @@ class DepthControl:
 			extra = {"source_sizes": sizes} if "source_sizes" in inspect.signature(post).parameters else {}
 			for d in post(result, target_sizes=sizes, **extra):
 				d = d["predicted_depth"].float().cpu().numpy()
-				d = -d if self.invert else d
-				lo, hi = float(d.min()), float(d.max())
-				if self.lo is None:
-					self.lo, self.hi = lo, hi
-				else:
-					k = self.range_smoothing
-					self.lo, self.hi = self.lo * k + lo * (1 - k), self.hi * k + hi * (1 - k)
-				out.append(np.clip((d - self.lo) / max(self.hi - self.lo, 1e-6), 0, 1))
+				out.append(-d if self.invert else d)
+		return out
+
+	def maps(self, frames):
+		''' float depth maps in 0..1 (near = 1), at the frames' size. '''
+		out = []
+		for d in self.predict(frames):
+			lo, hi = float(d.min()), float(d.max())
+			if self.lo is None:
+				self.lo, self.hi = lo, hi
+			else:
+				k = self.range_smoothing
+				self.lo, self.hi = self.lo * k + lo * (1 - k), self.hi * k + hi * (1 - k)
+			out.append(np.clip((d - self.lo) / max(self.hi - self.lo, 1e-6), 0, 1))
 		return out
 
 	def __call__(self, frames):
@@ -158,6 +164,15 @@ def family(name):
 def create_control(name, **kwargs):
 	family(name)
 	return CONTROLS[name][0](**kwargs)
+
+
+def depth_model(control_fn):
+	''' the DepthControl inside `control_fn` if it has one (depth and normal controls), so its
+	model is loaded once; otherwise a new Depth Anything V2 small. '''
+	for candidate in (control_fn, getattr(control_fn, "depth", None)):
+		if isinstance(candidate, DepthControl):
+			return candidate
+	return DepthControl()
 
 
 def match_color(frame, reference, amount=1.0):

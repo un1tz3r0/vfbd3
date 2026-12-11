@@ -92,11 +92,28 @@ def occlusion_mask(flow_ab, flow_ba, thresh=1.5):
 	''' 1.0 where a pixel of `a` has no consistent match in `b` (forward/backward round trip
 	fails). Tolerance grows with flow magnitude (Sundaram et al.) so fast motion alone is not
 	flagged; `thresh` is the constant error floor in pixels. '''
+	err2, tolerance2 = _round_trip(flow_ab, flow_ba, thresh)
+	return (err2 > tolerance2).astype(np.float32)
+
+
+def _round_trip(flow_ab, flow_ba, thresh):
+	''' squared forward/backward round-trip error per pixel of `a`, and its tolerance. '''
 	back = warp(flow_ba, flow_ab)
 	diff = flow_ab + back
 	err2 = (diff * diff).sum(axis=2)
 	mag2 = (flow_ab * flow_ab).sum(axis=2) + (back * back).sum(axis=2)
-	return (err2 > (0.01 * mag2 + thresh * thresh)).astype(np.float32)
+	return err2, 0.01 * mag2 + thresh * thresh
+
+
+def correspondence(estimate, a, b, thresh=1.5):
+	''' where each pixel of `a` is found in `b`, as an (h, w, 2) field of x, y positions in `b`
+	(pixel centres at i + 0.5), and how sure that is: 0..1, falling off as the forward/backward
+	round trip misses by more than the tolerance `occlusion_mask` uses. '''
+	flow_ab, flow_ba = estimate(a, b), estimate(b, a)
+	err2, tolerance2 = _round_trip(flow_ab, flow_ba, thresh)
+	h, w = flow_ab.shape[:2]
+	xx, yy = np.meshgrid(np.arange(w, dtype=np.float32) + 0.5, np.arange(h, dtype=np.float32) + 0.5)
+	return flow_ab + np.stack([xx, yy], -1), np.exp(-err2 / tolerance2).astype(np.float32)
 
 
 def flow_to_image(flow):
@@ -111,11 +128,12 @@ def flow_to_image(flow):
 
 def remap_flow(backward, forward, correspondence, confidence, iterations=4):
 	''' backward flow for an image whose pixel q shows what the input showed at
-	correspondence(q): q moves by forward(correspondence(q)), blended with forward(q) where
-	`confidence` is low, and the forward displacement is inverted by fixed-point iteration
+	correspondence(q) (positions with pixel centres at i + 0.5, as `correspondence` returns
+	them): q moves by forward(correspondence(q)), blended with forward(q) where `confidence`
+	is low, and the forward displacement is inverted by fixed-point iteration
 	(b(p) = -d(p + b(p))). '''
 	h, w = forward.shape[:2]
-	corr = cv2.resize(correspondence.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+	corr = cv2.resize(correspondence.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR) - 0.5
 	conf = cv2.resize(confidence.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)[..., None]
 	moved = cv2.remap(forward, corr[..., 0], corr[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 	displacement = forward + (moved - forward) * conf

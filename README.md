@@ -48,8 +48,10 @@ the next, and `--anchor first` gives every window the first output frame as a re
 last known frame warped along the input's optical flow, leaving only disoccluded areas to generate.
 
 **frame** runs, per frame: optical flow between the previous and current input → warp the
-previous output along it → blend with the current input (`--feedthrough`) → img2img at
-`--denoise` under the control signal → feed the result back. `--ip-adapter` also conditions
+previous output along it → blend with the current input (`--feedthrough`, 0.2) → img2img at
+`--denoise` (0.4) under the control signal → feed the result back. The defaults keep the output
+tied to the input: with no feedthrough and heavy denoising the loop drifts into a picture of
+its own that the input's motion no longer describes. `--ip-adapter` also conditions
 on the warped previous output as an image prompt.
 
 Newly revealed (disoccluded) areas, found by a forward/backward flow check, are generated
@@ -86,15 +88,21 @@ controlnetvideo's reference-only mode, generalised. Every self-attention layer a
 its own tokens plus those of the previous output (`--reference`, motion-compensated unless
 `--no-reference-warp`) and of the current input (`--reference-input`). Each strength is added
 to the attention scores as log(strength), so 0 is off, 1 is plain shared attention and more
-favours that image. `--reference-adain` matches feature statistics to the previous output,
-which holds colour. The old `refxl` recipe: `--feedthrough 1 --denoise 0.5 --reference 1
---reference-adain 0.5`. It costs one extra UNet pass per step.
+favours that image. `--reference-input` is 0.5 by default, which also holds the output to the
+input; `--reference-input 0` turns it off. `--reference-adain` matches feature statistics to the
+previous output, which holds colour. The old `refxl` recipe: `--feedthrough 1 --denoise 0.5
+--reference 1 --reference-adain 0.5`. It costs one extra UNet pass per step.
 
-`--flow-remap` (experimental) uses the same attention as a correspondence: for each output
-location, where in the input frame it was drawn from. The next frame then moves each part of
-the output by the input motion *of its source*, rather than the motion at its own position,
-which helps when heavy denoising has moved or reshaped things. It is read at the coarsest
-attention level (1/32 of the frame) and falls back to plain flow where attention is diffuse.
+### Flow remap
+
+`--flow-remap` (experimental, any backend) finds, for each output pixel, where the input frame
+shows the same thing: optical flow (`--motion-estimator`) between the output's depth map and
+the input's, each stretched to its own range, since depth survives a restyle where colour and
+texture do not. The next frame then moves each part of the output by the input motion *of its
+source* rather than the motion at its own position, which helps when denoising has moved or
+reshaped things. Where the forward and backward flows disagree it falls back to plain flow. It
+uses the depth control's model when `--control` is depth or normal, and loads Depth Anything
+V2 small otherwise; each frame costs two depth estimates and two flows.
 
 ### Live preview
 
@@ -104,9 +112,11 @@ labelled mosaic of any of these (or `all`). In Python, `frame.run(..., on_previe
 receives each image.
 
 Panels are normalised per frame so faint signals stay visible: flow, noise and masks such as
-`confidence` are stretched to their own min..max, and arrow panels magnify small offsets until
-the longest reaches about one arrow spacing (`vectors` also shrinks large ones). A ramp in the
-lower-right corner gives the range shown and the arrow gain, e.g. `0..2.47px x11`.
+`confidence` are stretched to their own min..max however small it is, on a log scale when the
+values span more than three decades (the legend then says `log`), and arrow panels magnify
+small offsets until the longest reaches about one arrow spacing (`vectors` also shrinks large
+ones). A ramp in the lower-right corner gives the range shown and the arrow gain, e.g.
+`0..2.47px x11`.
 
 | panel | shows |
 |---|---|
@@ -117,20 +127,24 @@ lower-right corner gives the range shown and the arrow gain, e.g. `0..2.47px x11
 | `occlusion` | newly revealed areas, generated anew |
 | `noise` | the starting noise (first three latent channels) |
 | `reference`, `warped` | the previous output before and after motion compensation |
-| `attention` | sdxl: correspondence arrows over the input, shortened and greyed by confidence |
-| `attended` | sdxl: the input resampled through the correspondence |
-| `correspondence` | sdxl: where each part of the output was drawn from in the input, as arrows over the two blended |
-| `confidence` | sdxl: how concentrated that attention was (white: within about one token) |
-| `attention_split` | sdxl: how attention divides between the frame itself (blue), the previous output (orange) and the input (green), with the mean shares |
+| `attention` | correspondence arrows over the input, shortened and greyed by confidence |
+| `attended` | the input resampled through the correspondence |
+| `correspondence` | where each part of the output is found in the input, as arrows over the two blended |
+| `confidence` | how far to trust the correspondence |
+| `attention_split` | sdxl: where attention leans, compared with the frame's average split between the frame itself (blue), the previous output (orange) and the input (green). Grey: splits like the frame as a whole; colour: gives that source more than its average share, amplified so the strongest leanings are in full colour. The legend gives the average split and the excess full colour stands for |
 
 An arrow starts where a point was in the first image and ends where it is in the second, so
 where the motion is right its head lands on the matching feature. Arrow colour is direction,
-on the same wheel as `flow`; dim arrows in `correspondence` are low confidence. The
-sdxl panels come from the coarsest attention level (1/32 of the frame) on the last step.
-`attention_split` needs `--reference` or `--reference-input`; `attention`, `attended`,
-`correspondence` and `confidence` add a reference pass on the input even without them
-(at strength 0, so the output is unchanged, but it costs one extra UNet pass per step,
-as `--flow-remap` does).
+on the same wheel as `flow`; dim arrows in `correspondence` are low confidence.
+With `--flow-remap`, `attention`, `attended`, `correspondence` and `confidence` show the depth
+correspondence it uses. Without it they show an sdxl attention correspondence instead: the
+attention-weighted mean position over the input, and how concentrated that attention was.
+That is a preview only: attention is usually too diffuse for it to mean much, and its arrows
+then all point at the middle of the frame. It and `attention_split` come from the coarsest
+attention level (1/32 of the frame) on the last step. `attention_split` needs `--reference` or
+`--reference-input`; the attention correspondence adds a reference pass on the input even
+without them (at strength 0, so the output is unchanged, but it costs one extra UNet pass
+per step).
 
 ### Colour creep
 

@@ -81,9 +81,15 @@ def legend(image, lo, hi, unit="", gain=1.0):
 
 
 def stretch(value):
-	''' (value min-max normalised to 0..1, min, max); a flat value is only clipped. '''
+	''' (value normalised to 0..1, min, max, whether on a log scale). Min-max, however small
+	the range; on a log scale when every value is positive and they span more than three
+	decades, so faint structure far below the peak still shows. A flat value is only clipped. '''
 	lo, hi = float(value.min()), float(value.max())
-	return ((value - lo) / (hi - lo) if hi - lo > 1e-6 else np.clip(value, 0, 1)), lo, hi
+	if not hi - lo > 1e-6 * max(abs(lo), abs(hi)):
+		return np.clip(value, 0, 1), lo, hi, False
+	if lo > 0 and hi > 1e3 * lo:
+		return (np.log(value) - math.log(lo)) / (math.log(hi) - math.log(lo)), lo, hi, True
+	return (value - lo) / (hi - lo), lo, hi, False
 
 
 def draw_vectors(value, size, spacing=24):
@@ -122,16 +128,28 @@ def draw_vectors(value, size, spacing=24):
 
 
 def draw_shares(value, size):
-	''' each share's colour, mixed by share, over a dimmed grey copy of the background. '''
+	''' where attention leans: each location's split compared with the frame's average split.
+	A location that splits like the frame as a whole shows the dimmed grey background; one that
+	gives a source more than its average share takes that source's colour, amplified so the
+	strongest leanings (99th percentile) are in full colour. The legend gives the average
+	split and the excess that full colour stands for. '''
+	k = len(value.names)
 	colors = np.array([SHARE_COLORS.get(n, (200, 200, 200)) for n in value.names], np.float32)
-	mix = cv2.resize(value.shares.astype(np.float32), size, interpolation=cv2.INTER_NEAREST).reshape(size[1], size[0], -1) @ colors
-	if value.background is not None:
-		gray = cv2.cvtColor(cv2.resize(value.background, size, interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
-		mix = mix * 0.75 + gray[..., None].astype(np.float32) * 0.25
+	shares = value.shares.astype(np.float32)
+	mean = shares.reshape(-1, k).mean(0)
+	excess = np.clip(shares - mean, 0, None)
+	top = max(float(np.percentile(excess.max(-1), 99)), 1e-3)   # below 0.1 points is rounding, not a lean
+	lean = cv2.resize(np.clip(excess / top, 0, 1), size, interpolation=cv2.INTER_NEAREST).reshape(size[1], size[0], k)
+	if value.background is None:
+		base = np.full((size[1], size[0], 1), 64, np.float32)
+	else:
+		base = cv2.cvtColor(cv2.resize(value.background, size, interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)[..., None] * 0.5
+	total = lean.sum(-1, keepdims=True)
+	mix = base * (1 - np.minimum(total, 1)) + (lean @ colors) / np.maximum(total, 1)
 	image = np.clip(mix, 0, 255).astype(np.uint8)
 	text = min(0.5, max(0.3, size[0] / 800))
-	mean = value.shares.reshape(-1, len(value.names)).mean(0)
 	lines = [(f"{n} {m:.0%}", SHARE_COLORS.get(n, (200, 200, 200))) for n, m in zip(value.names, mean)]
+	lines.append((f"full colour: +{top:.1%}", (255, 255, 255)))
 	_label(image, lines, (6, size[1] - (int(22 * text) + 4) * len(lines) + int(14 * text)), text)
 	return image
 def parse(panels):
@@ -197,10 +215,15 @@ def flow_vectors(background, flow, size, grid=32):
 
 
 def attention_vectors(background, correspondence, confidence, size):
-	''' one arrow per coarse attention token, from where in `background` it drew from to the
-	token itself, shortened and greyed by confidence the way flow remap discounts it (falling back
+	''' one arrow per cell of the correspondence grid (a dense field is averaged over 32 px
+	cells), from where in `background` it drew from to the cell itself, shortened and greyed by confidence the way flow remap discounts it (falling back
 	to plain flow where attention was diffuse), and magnified when the offsets are small. '''
 	h, w = background.shape[:2]
+	cells = max(1, h // 32), max(1, w // 32)
+	if correspondence.shape[0] > cells[0]:
+		# a dense (per-pixel) field: average it over 32 px cells
+		correspondence, confidence = (cv2.resize(np.asarray(v, np.float32), cells[::-1], interpolation=cv2.INTER_AREA)
+			for v in (correspondence, confidence))
 	gh, gw = correspondence.shape[:2]
 	conf = confidence.reshape(-1, 1)
 	heads = grid_centres(h, w, gh, gw)
@@ -234,11 +257,11 @@ def render(name, value, size):
 		scale = (float(magnitude.min()), float(magnitude.max()), "px")
 	elif name == "noise":
 		# first three latent channels as colour
-		image, lo, hi = stretch(value[:3].transpose(1, 2, 0))
-		image, scale = (image * 255).astype(np.uint8), (lo, hi, "sd")
+		image, lo, hi, log = stretch(value[:3].transpose(1, 2, 0))
+		image, scale = (image * 255).astype(np.uint8), (lo, hi, "sd" + " log" * log)
 	elif value.ndim == 2:
-		image, lo, hi = stretch(value.astype(np.float32))
-		image, scale = np.repeat((image * 255).astype(np.uint8)[..., None], 3, axis=2), (lo, hi, "")
+		image, lo, hi, log = stretch(value.astype(np.float64))
+		image, scale = np.repeat((image * 255).astype(np.uint8)[..., None], 3, axis=2), (lo, hi, " log" * log)
 	else:
 		image = value
 	if image.shape[:2] != (size[1], size[0]):
