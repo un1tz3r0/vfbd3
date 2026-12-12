@@ -21,7 +21,7 @@ class RecordingBackend:
 @pytest.mark.parametrize("panel", ["attention", "attended", "correspondence", "confidence"])
 def test_correspondence_panels_request_input_reference(panel):
 	backend = object.__new__(backends.SDXLBackend)
-	backend.cfg = frame.FrameConfig(prompt="x")
+	backend.cfg = frame.FrameConfig(prompt="x", reference_input=0.0)
 	backend.visualize = frozenset([panel])
 	backend.encode = lambda image: image
 	refs, names = backend.references({}, {"input": "frame"})
@@ -30,7 +30,7 @@ def test_correspondence_panels_request_input_reference(panel):
 
 def test_attention_split_alone_does_not_request_input_reference():
 	backend = object.__new__(backends.SDXLBackend)
-	backend.cfg = frame.FrameConfig(prompt="x")
+	backend.cfg = frame.FrameConfig(prompt="x", reference_input=0.0)
 	backend.visualize = frozenset(["attention_split"])
 	assert backend.references({}, {"input": "frame"}) == ([], [])
 
@@ -50,7 +50,7 @@ def test_frame_engine_runs_and_resumes(clip, tmp_path):
 
 	assert len(backend.calls) == 12
 	assert backend.calls[0] == dict(denoise=1.0, has_feedback=False, shape=(48, 64, 3))
-	assert all(c["has_feedback"] and c["denoise"] == 0.5 for i, c in enumerate(backend.calls) if i not in (0, 5))
+	assert all(c["has_feedback"] and c["denoise"] == 0.4 for i, c in enumerate(backend.calls) if i not in (0, 5))
 	assert backend.calls[5]["denoise"] == 0.3
 	# the noise field is latent sized and moves with the picture rather than being redrawn
 	assert backend.noise[0].shape == (4, 6, 8) and not np.array_equal(backend.noise[0], backend.noise[-1])
@@ -64,6 +64,23 @@ def test_frame_engine_runs_and_resumes(clip, tmp_path):
 	frame.run(clip, out, cfg, backend=more)
 	assert len(more.calls) == 12 and all(c["has_feedback"] for c in more.calls)
 	assert len(list(video.read_frames(out, (64, 48)))) == 24
+
+
+class GrayDepth:
+	''' stands in for the depth model: luminance as depth. '''
+
+	def predict(self, frames):
+		import cv2
+		return [cv2.cvtColor(f, cv2.COLOR_RGB2GRAY).astype(np.float32) for f in frames]
+
+
+def test_frame_engine_flow_remap_uses_depth_correspondence(clip, tmp_path, monkeypatch):
+	monkeypatch.setattr(control, "depth_model", lambda control_fn: GrayDepth())
+	cfg = frame.FrameConfig(prompt="x", backend="flux", control="canny", short_side=48, max_area=64 * 48,
+		duration=0.5, flow_remap=1.0, preview_panels="attention,attended,correspondence,confidence,output")
+	shown = []
+	frame.run(clip, tmp_path / "out.mp4", cfg, backend=RecordingBackend(), on_preview=shown.append)
+	assert len(shown) == 6 and shown[-1][:48, 64:128].std() > 0   # attended: the input resampled
 
 
 def tiny_sdxl_pipeline():
@@ -207,7 +224,7 @@ def test_sdxl_shared_attention_and_correspondence(monkeypatch):
 	images = dict(input=frame_in, feedback=previous, previous=previous)
 
 	def output(**settings):
-		cfg = frame.FrameConfig(prompt="a mural", control="canny", steps=4, guidance=1.0, seed=3, **settings)
+		cfg = frame.FrameConfig(prompt="a mural", control="canny", steps=4, guidance=1.0, seed=3, **{"reference_input": 0.0, **settings})
 		backend = backends.SDXLBackend(cfg, device="cpu", pipe=tiny_sdxl_pipeline())
 		return backend, backend.generate(frame_in, frame_in, 0.75, {}, noise=noise, images=images)
 
@@ -217,10 +234,9 @@ def test_sdxl_shared_attention_and_correspondence(monkeypatch):
 	# a strength of 0 removes the reference from attention entirely
 	_, off = output(reference_input=1e-30)
 	assert np.allclose(off.astype(int), plain.astype(int), atol=1)
+	# flow remap takes its correspondence from depth, so it no longer asks for an attention one
 	backend, _ = output(flow_remap=1.0)
-	corr, spread = backend.correspondence
-	assert corr.shape[2] == 2 and corr.shape[:2] == spread.shape and corr.min() >= 0 and corr.max() <= 8
-	assert backend.attention is None
+	assert backend.correspondence is None and backend.reference is None
 
 
 @pytest.mark.slow
@@ -234,7 +250,7 @@ def test_sdxl_attention_previews(monkeypatch):
 	images = dict(input=frame_in, feedback=previous, previous=previous)
 
 	def output(panels, **settings):
-		cfg = frame.FrameConfig(prompt="a mural", control="canny", steps=4, guidance=1.0, seed=3, **settings)
+		cfg = frame.FrameConfig(prompt="a mural", control="canny", steps=4, guidance=1.0, seed=3, **{"reference_input": 0.0, **settings})
 		backend = backends.SDXLBackend(cfg, device="cpu", pipe=tiny_sdxl_pipeline())
 		backend.visualize = frozenset(panels)
 		return backend, backend.generate(frame_in, frame_in, 0.75, {}, noise=noise, images=images)
@@ -245,6 +261,8 @@ def test_sdxl_attention_previews(monkeypatch):
 	assert np.allclose(seen.astype(int), plain.astype(int), atol=1)
 	shares, names = backend.attention
 	assert names == ("self", "input") and backend.correspondence is not None
+	corr, spread = backend.correspondence
+	assert corr.shape[2] == 2 and corr.shape[:2] == spread.shape and corr.min() >= 0 and corr.max() <= 8
 	assert shares.shape[2] == 2 and np.allclose(shares.sum(-1), 1, atol=1e-4) and np.allclose(shares[..., 1], 0)
 	# with both references at strength 1 every location gives each of them some attention
 	backend, _ = output(("attention_split",), reference=1.0, reference_input=1.0)
