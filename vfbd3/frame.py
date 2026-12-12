@@ -7,6 +7,7 @@ control signal extracted from the input. The result is fed back for the next fra
 image model is a backend (see backends.py): SDXL, Flux or SD3.
 """
 
+import copy
 from dataclasses import dataclass
 
 import cv2
@@ -91,13 +92,54 @@ def depth_correspondence(depth, estimate, output, frame):
 	return motion.correspondence(estimate, *maps)
 
 
+LOOP_STATE = "loop.pkl"
+
+
+def loop_state(done, field, compensate, source, chains, control_fn, backend):
+	''' what the loop carries from frame to frame beyond the saved frames themselves, after
+	`done` frames: the noise field and its generator, the smoothed motion, the flow-remap
+	correspondence, the filters' memory (but the input chain's, which replaying the skipped
+	input frames rebuilds), the depth control's value range and the backend's generator. All
+	are replaced rather than changed in place from frame to frame, except the filters' memory,
+	which is copied. '''
+	depth = control_fn if isinstance(control_fn, controls.DepthControl) else getattr(control_fn, "depth", None)
+	generator = getattr(backend, "generator", None)
+	return dict(done=done,
+		noise=None if field is None else (field.field, field.rng.bit_generator.state),
+		flow=compensate.flow, source=source,
+		filters={name: copy.deepcopy(chain._states) for name, chain in chains.items() if name != "input"},
+		depth_range=(depth.lo, depth.hi) if isinstance(depth, controls.DepthControl) else None,
+		generator=None if generator is None else generator.get_state())
+
+
+def restore_loop_state(state, field, compensate, chains, control_fn, backend):
+	''' put a `loop_state` back; returns the flow-remap correspondence. '''
+	if field is not None and state["noise"] is not None:
+		field.field, field.rng.bit_generator.state = state["noise"]
+	compensate.flow = state["flow"]
+	for name, states in state["filters"].items():
+		if len(states) == len(chains[name]._states):
+			chains[name]._states = states
+	depth = control_fn if isinstance(control_fn, controls.DepthControl) else getattr(control_fn, "depth", None)
+	if isinstance(depth, controls.DepthControl) and state["depth_range"] is not None:
+		depth.lo, depth.hi = state["depth_range"]
+	if getattr(backend, "generator", None) is not None and state["generator"] is not None:
+		backend.generator.set_state(state["generator"])
+	return state["source"]
+
+
 def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=None, on_preview=None):
 	''' restyle `input_path` into `output_path`.
 
 	`on_frame(index, seconds)` may return a dict overriding `denoise`, `feedthrough`,
 	`control_scale`, `guidance`, `ip_adapter`, `reference` or `reference_input` for that frame;
 	this is the hook parameter animation (audio-reactive or otherwise) plugs into.
-	`on_preview(image)` receives each preview image (see `cfg.preview_panels`). '''
+	`on_preview(image)` receives each preview image (see `cfg.preview_panels`).
+
+	An interrupt (Ctrl-C, Colab's "interrupt execution") stops after the frame in progress, a
+	second one at once; either way the frames so far are written to `output_path` and the
+	loop's state is saved, so running again with the same settings continues exactly where it
+	stopped. '''
 	info = video.probe(input_path)
 	fps = cfg.fps or info.fps
 	size = video.fit_size(info.width, info.height, short_side=cfg.short_side, max_area=cfg.max_area, multiple=16)
@@ -123,69 +165,90 @@ def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=No
 	if work.done:
 		prev_output = work.load(work.done - 1)
 		first_output = work.load(0)
-
-	frames_in = video.read_frames(input_path, size, fps=cfg.fps, start=cfg.start, duration=cfg.duration)
-	for index, frame in enumerate(tqdm(frames_in, total=total, unit="frame")):
-		position = dict(x=index / total, n=index, fps=fps)
-		frame = chains["input"](frame, **position)
-		if index < work.done:
-			prev_input = frame
-			continue
-		params = (on_frame(index, index / fps) if on_frame else None) or {}
-		feedthrough = params.get("feedthrough", cfg.feedthrough)
-
-		regen = feedback = warped = None
-		if prev_output is None:
-			init = frame
-			denoise = cfg.first_denoise
+		state = work.load_pickle(LOOP_STATE)
+		if state is not None and state["done"] == work.done:
+			source = restore_loop_state(state, field, compensate, chains, control_fn, backend)
+			print("restored the loop state saved when the last run stopped")
 		else:
-			remap = None if source is None else (source[0], cfg.flow_remap * source[1])
-			feedback, occluded = compensate(prev_input, frame, prev_output, remap=remap)
-			warped = feedback
-			if cfg.noise == "warp":
-				field.advance(compensate.output_flow, occluded)
-			if occluded is not None:
-				# drop speckle, then feather: those areas start from the input and are re-generated
-				regen = cv2.GaussianBlur(cv2.morphologyEx(occluded, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)), (0, 0), 3)
-				soft = regen[..., None]
-				feedback = (feedback * (1 - soft) + frame * soft).astype(np.uint8)
-				if regen.max() < 0.05:
-					regen = None
-			feedback = chains["feedback"](feedback, **position)
-			init = cv2.addWeighted(frame, feedthrough, feedback, 1.0 - feedthrough, 0)
-			denoise = params.get("denoise", cfg.denoise)
+			print("no loop state saved at this frame (the last run did not stop cleanly): "
+				"noise, motion smoothing and filter memory start afresh")
 
-		control = chains["control"](control_fn([frame])[0], **position)
-		noise = field.latent() if field else None
-		output = backend.generate(init, control, denoise, params, noise=noise, regen=regen,
-			images=dict(input=frame, feedback=feedback, previous=prev_output))
-		if first_output is None:
-			first_output = output
-		else:
-			output = controls.match_color(output, first_output, cfg.color_fix)
-		output = chains["output"](output, **position)
-		if depth is not None:
-			source = depth_correspondence(depth, compensate.estimate, output, frame)
+	state = None
+	with common.Interrupts("frame") as stop:
+		frames_in = video.read_frames(input_path, size, fps=cfg.fps, start=cfg.start, duration=cfg.duration)
+		segment = work.segment(fps)
+		try:
+			for index, frame in enumerate(tqdm(frames_in, total=total, unit="frame")):
+				if stop.requested:
+					break
+				position = dict(x=index / total, n=index, fps=fps)
+				frame = chains["input"](frame, **position)
+				if index < work.done:
+					prev_input = frame
+					continue
+				params = (on_frame(index, index / fps) if on_frame else None) or {}
+				feedthrough = params.get("feedthrough", cfg.feedthrough)
 
-		work.save(index, output)
-		work.commit(index + 1)
-		if show.active:
-			if depth is not None:
-				corr, conf = source
-			else:
-				corr, spread = getattr(backend, "correspondence", None) or (None, None)
-				corr = None if corr is None else corr * scale
-				conf = None if spread is None else confidence(spread, scale)
-			flow = compensate.output_flow if feedback is not None else None
-			attention = getattr(backend, "attention", None)
-			show(input=frame, control=control, flow=flow, vectors=None if flow is None else (prev_input, flow),
-				flow_vectors=previews.Vectors.from_flow(prev_input, frame, flow) if flow is not None else None,
-				occlusion=regen, noise=noise, reference=prev_output, warped=warped, feedback=feedback, init=init,
-				output=output, attention=None if corr is None else (frame, corr, conf),
-				attended=None if corr is None else (frame, corr),
-				correspondence=previews.Vectors(frame, output, corr, conf) if corr is not None else None,
-				confidence=conf, attention_split=previews.Shares(*attention, output) if attention else None)
-		prev_input, prev_output = frame, output
+				regen = feedback = warped = None
+				if prev_output is None:
+					init = frame
+					denoise = cfg.first_denoise
+				else:
+					remap = None if source is None else (source[0], cfg.flow_remap * source[1])
+					feedback, occluded = compensate(prev_input, frame, prev_output, remap=remap)
+					warped = feedback
+					if cfg.noise == "warp":
+						field.advance(compensate.output_flow, occluded)
+					if occluded is not None:
+						# drop speckle, then feather: those areas start from the input and are re-generated
+						regen = cv2.GaussianBlur(cv2.morphologyEx(occluded, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)), (0, 0), 3)
+						soft = regen[..., None]
+						feedback = (feedback * (1 - soft) + frame * soft).astype(np.uint8)
+						if regen.max() < 0.05:
+							regen = None
+					feedback = chains["feedback"](feedback, **position)
+					init = cv2.addWeighted(frame, feedthrough, feedback, 1.0 - feedthrough, 0)
+					denoise = params.get("denoise", cfg.denoise)
 
-	return common.finish(work, output_path, fps, audio_from=input_path if info.has_audio else None,
-		audio_start=cfg.start, upscale_to=cfg.upscale, upscale_model=cfg.upscale_model)
+				control = chains["control"](control_fn([frame])[0], **position)
+				noise = field.latent() if field else None
+				output = backend.generate(init, control, denoise, params, noise=noise, regen=regen,
+					images=dict(input=frame, feedback=feedback, previous=prev_output))
+				if first_output is None:
+					first_output = output
+				else:
+					output = controls.match_color(output, first_output, cfg.color_fix)
+				output = chains["output"](output, **position)
+				if depth is not None:
+					source = depth_correspondence(depth, compensate.estimate, output, frame)
+
+				work.save(index, output)
+				work.commit(index + 1)
+				segment.write(output)
+				state = loop_state(index + 1, field, compensate, source, chains, control_fn, backend)
+				if show.active:
+					if depth is not None:
+						corr, conf = source
+					else:
+						corr, spread = getattr(backend, "correspondence", None) or (None, None)
+						corr = None if corr is None else corr * scale
+						conf = None if spread is None else confidence(spread, scale)
+					flow = compensate.output_flow if feedback is not None else None
+					attention = getattr(backend, "attention", None)
+					show(input=frame, control=control, flow=flow, vectors=None if flow is None else (prev_input, flow),
+						flow_vectors=previews.Vectors.from_flow(prev_input, frame, flow) if flow is not None else None,
+						occlusion=regen, noise=noise, reference=prev_output, warped=warped, feedback=feedback, init=init,
+						output=output, attention=None if corr is None else (frame, corr, conf),
+						attended=None if corr is None else (frame, corr),
+						correspondence=previews.Vectors(frame, output, corr, conf) if corr is not None else None,
+						confidence=conf, attention_split=previews.Shares(*attention, output) if attention else None)
+				prev_input, prev_output = frame, output
+		except KeyboardInterrupt:
+			pass   # a second interrupt: the frame in progress is dropped
+		finally:
+			stop.finishing()   # from here on, interrupts only print a note
+			segment.close()
+		if state is not None:
+			work.save_pickle(LOOP_STATE, state)
+		return common.finish(work, output_path, fps, audio_from=input_path if info.has_audio else None,
+			audio_start=cfg.start, upscale_to=cfg.upscale, upscale_model=cfg.upscale_model, complete=not stop.requested)
