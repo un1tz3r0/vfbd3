@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -210,6 +211,10 @@ def encode(work, dest, fps, count, args):
 	ext, vopts = CODECS[args.codec]
 	crf = args.crf if args.crf is not None else DEFAULT_CRF.get(args.codec)
 	vopts = [o.replace("{crf}", str(crf)) for o in vopts]
+	# encode on local disk: +faststart rewrites the finished file, which an rclone mount without
+	# --vfs-cache-mode writes refuses. The result is then copied over in one sequential write.
+	local_dir = tempfile.TemporaryDirectory(prefix="vfbd3-partial-", dir=args.tmp_dir)
+	local = pathlib.Path(local_dir.name) / dest.name
 	tmp = dest.with_name(dest.stem + ".tmp" + ext)
 	cmd = ["ffmpeg", "-v", "error", "-stats", "-nostdin", "-y",
 		"-framerate", repr(fps), "-start_number", "0", "-i", str(work / "frames" / "%07d.png")]
@@ -218,13 +223,15 @@ def encode(work, dest, fps, count, args):
 			"-shortest"]
 	# 4:2:0 needs even dimensions
 	cmd += ["-frames:v", str(count), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", *vopts,
-		"-metadata", f"comment={stamp(count, args)}", str(tmp)]
+		"-metadata", f"comment={stamp(count, args)}", str(local)]
 	dest.parent.mkdir(parents=True, exist_ok=True)
 	try:
 		subprocess.run(cmd, check=True)
+		shutil.copyfile(local, tmp)
 		tmp.replace(dest)
 	finally:
 		tmp.unlink(missing_ok=True)
+		local_dir.cleanup()
 
 
 def assemble(args):
@@ -240,6 +247,7 @@ def assemble(args):
 		if not works:
 			sys.exit(f"no run in {root} matches {' '.join(args.runs)} (use full names or globs, "
 				"e.g. out_c or 'out_frame_*')")
+	failed = []
 	for work in works:
 		name = work.with_suffix("").with_suffix("").name
 		done_output = has_output(work)
@@ -262,9 +270,21 @@ def assemble(args):
 		if not args.force and encoded_stamp(dest) == stamp(count, args):
 			print(f"{name}: {dest.name} is up to date ({count} frames), skipping")
 			continue
-		print(f"{name}: {count} frames, {w}x{h} @ {fps:.3f} fps ({count / fps:.1f} s) -> {dest}")
-		if not args.dry_run:
+		print(f"{name}: {count} frames, {w}x{h} @ {fps:.3f} fps ({count / fps:.1f} s) -> {dest}",
+			flush=True)
+		if args.dry_run:
+			continue
+		started = time.monotonic()
+		try:
 			encode(work, dest, fps, count, args)
+		except (subprocess.CalledProcessError, OSError) as e:
+			print(f"{name}: FAILED ({e})", file=sys.stderr, flush=True)
+			failed.append(name)
+			continue
+		print(f"{name}: done in {time.monotonic() - started:.0f} s, "
+			f"{dest.stat().st_size / 1e6:.1f} MB", flush=True)
+	if failed:
+		sys.exit(f"{len(failed)} run(s) failed: {' '.join(failed)}")
 
 
 def main():
@@ -288,6 +308,8 @@ def main():
 	enc.add_argument("--audio-from", metavar="FILE", help="mux this file's audio in, trimmed to "
 		"the video")
 	enc.add_argument("--out-dir", help="write the videos here instead of next to the runs")
+	enc.add_argument("--tmp-dir", help="local folder to encode in before copying to the "
+		"destination (default: the system temp folder)")
 	enc.add_argument("--all-frames", action="store_true", help="use every contiguous frame on "
 		"disk, not just the ones state.json counts as done")
 	enc.add_argument("--force", action="store_true", help="re-encode even if up to date")
