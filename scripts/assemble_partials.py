@@ -18,6 +18,8 @@ Needs only Python 3 and ffmpeg/ffprobe; mounting needs rclone with a `drive:` re
 """
 
 import argparse
+import collections
+import concurrent.futures
 import fnmatch
 import json
 import os
@@ -207,6 +209,22 @@ def has_output(work):
 	return None
 
 
+def read_frames(frames_dir, count, jobs):
+	''' yield the bytes of frames 0..count-1 in order, reading up to `jobs` ahead in parallel.
+	On a network mount most of the time per file is the latency of opening it, so reading
+	several at once is several times faster than ffmpeg reading them one by one. '''
+	def read(index):
+		return (frames_dir / f"{index:07d}.png").read_bytes()
+	with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+		pending = collections.deque()
+		next_index = 0
+		while pending or next_index < count:
+			while next_index < count and len(pending) < jobs:
+				pending.append(pool.submit(read, next_index))
+				next_index += 1
+			yield pending.popleft().result()
+
+
 def encode(work, dest, fps, count, args):
 	ext, vopts = CODECS[args.codec]
 	crf = args.crf if args.crf is not None else DEFAULT_CRF.get(args.codec)
@@ -216,8 +234,9 @@ def encode(work, dest, fps, count, args):
 	local_dir = tempfile.TemporaryDirectory(prefix="vfbd3-partial-", dir=args.tmp_dir)
 	local = pathlib.Path(local_dir.name) / dest.name
 	tmp = dest.with_name(dest.stem + ".tmp" + ext)
+	# frames are piped in, read by read_frames() several at a time
 	cmd = ["ffmpeg", "-v", "error", "-stats", "-nostdin", "-y",
-		"-framerate", repr(fps), "-start_number", "0", "-i", str(work / "frames" / "%07d.png")]
+		"-f", "image2pipe", "-c:v", "png", "-framerate", repr(fps), "-i", "-"]
 	if args.audio_from:
 		cmd += ["-i", args.audio_from, "-map", "0:v", "-map", "1:a?", "-c:a", "aac", "-b:a", "192k",
 			"-shortest"]
@@ -226,7 +245,20 @@ def encode(work, dest, fps, count, args):
 		"-metadata", f"comment={stamp(count, args)}", str(local)]
 	dest.parent.mkdir(parents=True, exist_ok=True)
 	try:
-		subprocess.run(cmd, check=True)
+		proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+		try:
+			for data in read_frames(work / "frames", count, args.jobs):
+				proc.stdin.write(data)
+		except BrokenPipeError:
+			pass  # ffmpeg quit early; its exit code says why
+		finally:
+			try:
+				proc.stdin.close()
+			except BrokenPipeError:
+				pass
+			code = proc.wait()
+		if code != 0:
+			raise subprocess.CalledProcessError(code, cmd)
 		shutil.copyfile(local, tmp)
 		tmp.replace(dest)
 	finally:
@@ -308,6 +340,8 @@ def main():
 	enc.add_argument("--audio-from", metavar="FILE", help="mux this file's audio in, trimmed to "
 		"the video")
 	enc.add_argument("--out-dir", help="write the videos here instead of next to the runs")
+	enc.add_argument("-j", "--jobs", type=int, default=16, help="frames to read in parallel "
+		"(default: %(default)s); most of the time per frame on a network mount is latency")
 	enc.add_argument("--tmp-dir", help="local folder to encode in before copying to the "
 		"destination (default: the system temp folder)")
 	enc.add_argument("--all-frames", action="store_true", help="use every contiguous frame on "
