@@ -4,3 +4,4 @@ __pycache__/
 .pytest_cache/
 *.work/
 out*.mp4
+/drive-vfbd3
