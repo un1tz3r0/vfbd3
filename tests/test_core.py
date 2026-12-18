@@ -35,6 +35,65 @@ def test_write_video_keeps_audio(clip, tmp_path):
 	assert info.duration == pytest.approx(2.0, abs=0.2)
 
 
+def test_segments_join_without_reencoding(clip, tmp_path):
+	frames = list(video.read_frames(clip, (64, 48)))
+	for start, end in ((0, 10), (10, 24)):
+		encoder = video.Encoder(tmp_path / f"{start}.mp4", 12)
+		for f in frames[start:end]:
+			encoder.write(f)
+		assert encoder.close() == end - start
+	out = tmp_path / "joined.mp4"
+	video.concat([tmp_path / "0.mp4", tmp_path / "10.mp4"], out, audio_from=clip)
+	info = video.probe(out)
+	joined = list(video.read_frames(out, (64, 48)))
+	assert info.has_audio and len(joined) == 24
+	# the second segment's first frame lands where it belongs
+	err = [np.abs(a.astype(int) - b.astype(int)).mean() for a, b in zip(joined, frames)]
+	assert max(err) < 6
+
+
+def test_workdir_rebuilds_segments_a_killed_run_left_unfinished(clip, tmp_path):
+	frames = list(video.read_frames(clip, (64, 48)))[:10]
+	out = tmp_path / "out.mp4"
+	work = video.Workdir(out, "sig")
+	segment = work.segment(12)
+	for i, f in enumerate(frames[:4]):
+		work.save(i, f)
+		work.commit(i + 1)
+		segment.write(f)
+	segment.close()
+	# a second run is killed outright: frames saved and committed, its segment never closed
+	segment = work.segment(12)
+	for i, f in enumerate(frames[4:], 4):
+		work.save(i, f)
+		work.commit(i + 1)
+		segment.write(f)
+	segment.proc.kill()
+	segment.proc.wait()
+	again = video.Workdir(out, "sig")
+	assert again.done == 10 and again.segments == [{"start": 0, "count": 4}]
+	assert not again.segment_path(4).exists()
+	files = again.segment_files(12)
+	assert [f.name for f in files] == ["0000000.mp4", "0000004.mp4"]
+	video.concat(files, out)
+	assert len(list(video.read_frames(out, (64, 48)))) == 10
+
+
+def test_interrupts_stop_cleanly_then_at_once():
+	import signal
+	from vfbd3 import common
+	before = signal.getsignal(signal.SIGINT)
+	with common.Interrupts() as stop:
+		assert not stop.requested
+		signal.raise_signal(signal.SIGINT)
+		assert stop.requested
+		with pytest.raises(KeyboardInterrupt):
+			signal.raise_signal(signal.SIGINT)
+		stop.finishing()
+		signal.raise_signal(signal.SIGINT)   # only a note now
+	assert signal.getsignal(signal.SIGINT) is before
+
+
 def test_workdir_resume(tmp_path):
 	out = tmp_path / "out.mp4"
 	work = video.Workdir(out, "sig")

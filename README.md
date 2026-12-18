@@ -20,6 +20,26 @@ Open `notebooks/vfbd3_colab.ipynb` in Colab with a T4 (or better) runtime. Keep 
 Drive: frames are saved to `<output>.work/` as they finish, and re-running a cell after a
 disconnect continues from the last finished frame.
 
+## Stopping and resuming
+
+An interrupt (Ctrl-C, or Colab's stop button / Runtime → Interrupt execution) lets the frame in
+progress finish (for `vace`, the window), then writes the frames so far to the output file and
+returns. A second interrupt drops that frame and stops at once. Running again with the same
+settings continues from there; `--restart` starts over instead.
+
+Each run also encodes its frames into an mp4 segment in `<output>.work/segments/` as they are
+made, and the output is those segments joined without re-encoding. Every segment starts on a
+keyframe, so the joins don't show and writing the output takes seconds. If a run is killed
+outright (a disconnect), its unfinished segment is discarded and those frames are encoded again
+from the saved images. A stopped run is written at working size; `--upscale` applies once the
+whole clip is done.
+
+When a `frame` run stops cleanly it also saves what the loop carries from frame to frame
+(`loop.pkl`): the noise field, the smoothed motion, the flow-remap correspondence, the filters'
+memory, the depth range and the random generator. The next run picks these up and produces the
+same frames an uninterrupted run would have. After a disconnect they are not saved, so they
+start afresh at the resume point.
+
 ## Command line
 
 ```sh

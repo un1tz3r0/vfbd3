@@ -1,12 +1,19 @@
 """
 Video I/O through the ffmpeg command line (present on Colab and most desktops), plus the
 resumable on-disk work directory both engines write their output frames into.
+
+ffmpeg runs in its own session (process group), so a Ctrl-C in a terminal reaches only Python,
+which then shuts the encoders down cleanly instead of finding them killed.
 """
 
 import json
+import os
 import pathlib
+import pickle
+import secrets
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 
 import cv2
@@ -87,7 +94,7 @@ def read_frames(path, size, fps=None, start=None, duration=None):
 	filters.append(f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos")
 	filters.append(f"crop={w}:{h}")
 	cmd += ["-vf", ",".join(filters), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-	proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+	proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, start_new_session=True)
 	nbytes = w * h * 3
 	try:
 		while True:
@@ -96,61 +103,119 @@ def read_frames(path, size, fps=None, start=None, duration=None):
 				break
 			yield np.frombuffer(buf, np.uint8).reshape(h, w, 3).copy()
 	finally:
+		# killed, not terminated: on SIGTERM ffmpeg tries to finish its output, and reports the
+		# pipe a reader that stopped early has closed as broken
+		proc.kill()
 		proc.stdout.close()
-		proc.terminate()
 		proc.wait()
 
 
-def write_video(path, frames, fps, audio_from=None, audio_start=None, crf=16):
+CRF = 16   # h264 quality of every encode; segments must share it to be joined without re-encoding
+
+
+def _audio_args(audio_from, audio_start):
+	''' mux in the audio of `audio_from` (input 1), offset by `audio_start` seconds and cut to the video. '''
+	if not audio_from:
+		return [], []
+	return [*(["-ss", str(audio_start)] if audio_start else []), "-i", str(audio_from)], \
+		["-map", "0:v", "-map", "1:a?", "-c:a", "aac", "-shortest"]
+
+
+class Encoder:
+	''' h264 encoder fed one RGB uint8 frame at a time (all the same size); `close` finishes
+	the file and returns the number of frames written. With `audio_from`, as `write_video`. '''
+
+	def __init__(self, path, fps, audio_from=None, audio_start=None, crf=CRF):
+		self.path, self.fps, self.crf = path, fps, crf
+		self.audio = _audio_args(audio_from, audio_start)
+		self.proc, self.size, self.count = None, None, 0
+
+	def write(self, frame):
+		h, w = frame.shape[:2]
+		if self.proc is None:
+			self.size = (w, h)
+			cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y",
+				"-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(self.fps), "-i", "-",
+				*self.audio[0], *self.audio[1],
+				# yuv420p needs even dimensions
+				"-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+				"-crf", str(self.crf), str(self.path)]
+			pathlib.Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+			self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, start_new_session=True)
+		elif (w, h) != self.size:
+			raise ValueError(f"frame {self.count} is {w}x{h}, expected {self.size[0]}x{self.size[1]}")
+		self.proc.stdin.write(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
+		self.count += 1
+
+	def close(self, check=True):
+		if self.proc is None:
+			return self.count
+		self.proc.stdin.close()
+		code = self.proc.wait()
+		self.proc = None
+		if check and code != 0:
+			raise RuntimeError(f"ffmpeg failed writing {self.path} (exit code {code})")
+		return self.count
+
+
+def write_video(path, frames, fps, audio_from=None, audio_start=None, crf=CRF):
 	''' encode an iterable of same-sized RGB uint8 frames to h264. If `audio_from` names a
 	file with an audio stream, it is muxed in (offset by `audio_start` seconds) and trimmed
 	to the video's length. Returns the number of frames written. '''
-	frames = iter(frames)
-	first = next(frames, None)
-	if first is None:
-		raise ValueError("no frames to write")
-	h, w = first.shape[:2]
-	cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y",
-		"-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-"]
-	if audio_from:
-		if audio_start:
-			cmd += ["-ss", str(audio_start)]
-		cmd += ["-i", str(audio_from), "-map", "0:v", "-map", "1:a?", "-c:a", "aac", "-shortest"]
-	# yuv420p needs even dimensions
-	cmd += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-		"-crf", str(crf), str(path)]
-	pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
-	proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-	count = 0
+	encoder = Encoder(path, fps, audio_from, audio_start, crf)
 	try:
-		frame = first
-		while frame is not None:
-			if frame.shape[:2] != (h, w):
-				raise ValueError(f"frame {count} is {frame.shape[1]}x{frame.shape[0]}, expected {w}x{h}")
-			proc.stdin.write(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
-			count += 1
-			frame = next(frames, None)
+		for frame in frames:
+			encoder.write(frame)
+	except BaseException:
+		encoder.close(check=False)
+		raise
+	if not encoder.close():
+		raise ValueError("no frames to write")
+	return encoder.count
+
+
+def concat(paths, output, audio_from=None, audio_start=None):
+	''' join h264 files encoded with the same settings into `output` without re-encoding:
+	each starts with a keyframe, so the joins don't show. Audio as `write_video`. `output` is
+	replaced only once the new file is complete. '''
+	output = pathlib.Path(output)
+	output.parent.mkdir(parents=True, exist_ok=True)
+	tmp = output.with_name(f".{output.stem}.{secrets.token_hex(4)}{output.suffix}")
+	with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as listing:
+		for path in paths:
+			quoted = str(pathlib.Path(path).resolve()).replace("'", "'\\''")
+			listing.write(f"file '{quoted}'\n")
+	audio_in, audio_out = _audio_args(audio_from, audio_start)
+	try:
+		subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", listing.name,
+			*audio_in, *audio_out, "-c:v", "copy", str(tmp)], check=True, start_new_session=True)
+		os.replace(tmp, output)
 	finally:
-		proc.stdin.close()
-		code = proc.wait()
-	if code != 0:
-		raise RuntimeError(f"ffmpeg failed writing {path} (exit code {code})")
-	return count
+		os.unlink(listing.name)
+		tmp.unlink(missing_ok=True)
 
 
 class Workdir:
 	''' Output frames on disk next to the output video (`<output>.work/`), so an interrupted
 	run (a Colab disconnect, say) picks up where it stopped. `done` counts the frames that
-	are final; frames are only counted once `commit` records them. '''
+	are final; frames are only counted once `commit` records them.
+
+	Each run also encodes the frames it adds into an mp4 segment as it goes (`segment`), so
+	the video is the segments joined without re-encoding (`segment_files`). A segment counts
+	once it is closed cleanly; one cut off by a killed run is deleted and its frames encoded
+	again from the saved images. '''
 
 	def __init__(self, output, signature, restart=False):
 		self.path = pathlib.Path(str(output) + ".work")
 		self.frames_dir = self.path / "frames"
+		self.segments_dir = self.path / "segments"
 		self.state_file = self.path / "state.json"
 		if restart and self.path.exists():
 			shutil.rmtree(self.path)
 		self.frames_dir.mkdir(parents=True, exist_ok=True)
+		self.segments_dir.mkdir(exist_ok=True)
 		self.done = 0
+		self.segments = []   # closed segments, as {"start": first frame, "count": frames}
 		if self.state_file.exists():
 			state = json.loads(self.state_file.read_text())
 			if state.get("signature") != signature:
@@ -159,7 +224,12 @@ class Workdir:
 					f"({state.get('signature')} vs {signature}). Use restart to discard them, "
 					"or choose another output name.")
 			self.done = int(state.get("done", 0))
+			self.segments = state.get("segments", [])
 		self.signature = signature
+		closed = {self.segment_path(s["start"]) for s in self.segments}
+		for path in self.segments_dir.glob("*.mp4"):
+			if path not in closed:
+				path.unlink()
 
 	def frame_path(self, index):
 		return self.frames_dir / f"{index:07d}.png"
@@ -177,8 +247,47 @@ class Workdir:
 	def commit(self, done):
 		self.done = done
 		tmp = self.state_file.with_suffix(".tmp")
-		tmp.write_text(json.dumps({"signature": self.signature, "done": done}))
+		tmp.write_text(json.dumps({"signature": self.signature, "done": done, "segments": self.segments}))
 		tmp.replace(self.state_file)
+
+	def segment_path(self, start):
+		return self.segments_dir / f"{start:07d}.mp4"
+
+	def segment(self, fps):
+		''' a Segment for the frames this run adds from `done` on: write each frame to it once
+		it is committed, and close it however the run ends. '''
+		return Segment(self, fps)
+
+	def segment_files(self, fps):
+		''' the segments that together hold frames 0..done, in order. Frames no closed segment
+		holds (from a run that was killed, or from before segments) are encoded first. '''
+		def fill(start, end):
+			encoder = Encoder(self.segment_path(start), fps)
+			for index in range(start, end):
+				encoder.write(self.load(index))
+			return {"start": start, "count": encoder.close()}
+
+		cursor, segments = 0, []
+		for s in sorted(self.segments, key=lambda s: s["start"]):
+			if s["start"] > cursor:
+				segments.append(fill(cursor, s["start"]))
+			segments.append(s)
+			cursor = s["start"] + s["count"]
+		if cursor < self.done:
+			segments.append(fill(cursor, self.done))
+		if segments != self.segments:
+			self.segments = segments
+			self.commit(self.done)
+		return [self.segment_path(s["start"]) for s in segments]
+
+	def save_pickle(self, name, value):
+		tmp = self.path / f".{name}.tmp"
+		tmp.write_bytes(pickle.dumps(value))
+		tmp.replace(self.path / name)
+
+	def load_pickle(self, name):
+		path = self.path / name
+		return pickle.loads(path.read_bytes()) if path.exists() else None
 
 	def frames(self):
 		for index in range(self.done):
@@ -190,6 +299,24 @@ class Workdir:
 	def load_image(self, name):
 		image = cv2.imread(str(self.path / name), cv2.IMREAD_COLOR)
 		return None if image is None else cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+
+class Segment(Encoder):
+	''' an Encoder whose file `close` records in its Workdir. '''
+
+	def __init__(self, work, fps):
+		super().__init__(work.segment_path(work.done), fps)
+		self.work, self.start = work, work.done
+
+	def close(self):
+		try:
+			count = super().close()
+		except RuntimeError:
+			count = 0   # left unrecorded: its frames are encoded again from the images
+		if count:
+			self.work.segments.append({"start": self.start, "count": count})
+			self.work.commit(self.work.done)
+		return count
 
 
 def download(url, folder=".", max_height=1080):

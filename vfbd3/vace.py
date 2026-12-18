@@ -163,7 +163,9 @@ def _warp_fill(cfg, estimator, last_input, last_output, new_inputs, control_fram
 
 def run(input_path, output_path, cfg, pipe=None, embeds=None, control_fn=None):
 	''' restyle `input_path` into `output_path`. `pipe`/`embeds` may be passed in to reuse
-	loaded models across runs (and by the tests); otherwise they are loaded here. '''
+	loaded models across runs (and by the tests); otherwise they are loaded here. An interrupt
+	stops after the window in progress, a second one at once; the frames so far are written to
+	`output_path`, and running again continues from there. '''
 	import torch
 
 	info = video.probe(input_path)
@@ -186,52 +188,63 @@ def run(input_path, output_path, cfg, pipe=None, embeds=None, control_fn=None):
 
 	total = int((cfg.duration or info.duration) * cfg.fps)
 	frames_in = video.read_frames(input_path, size, fps=cfg.fps, start=cfg.start, duration=cfg.duration)
-	progress = tqdm(total=total, initial=work.done, unit="frame")
-	for start, new_inputs, last_input in iter_chunks(frames_in, cfg.chunk_frames, cfg.overlap, skip=work.done):
-		known = [work.load(i) for i in range(max(0, start - cfg.overlap), start)]
-		control_frames = control_fn(new_inputs)
+	with common.Interrupts("window") as stop:
+		progress = tqdm(total=total, initial=work.done, unit="frame")
+		segment = work.segment(cfg.fps)
+		try:
+			for start, new_inputs, last_input in iter_chunks(frames_in, cfg.chunk_frames, cfg.overlap, skip=work.done):
+				if stop.requested:
+					break
+				known = [work.load(i) for i in range(max(0, start - cfg.overlap), start)]
+				control_frames = control_fn(new_inputs)
 
-		frames = known + control_frames
-		black, white = np.zeros((height, width), np.uint8), np.full((height, width), 255, np.uint8)
-		masks = [black] * len(known) + [white] * len(control_frames)
-		if estimator is not None and known:
-			filled, filled_masks = _warp_fill(cfg, estimator, last_input, known[-1], new_inputs, control_frames)
-			frames[len(known):len(known) + len(filled)] = filled
-			masks[len(known):len(known) + len(filled)] = filled_masks
+				frames = known + control_frames
+				black, white = np.zeros((height, width), np.uint8), np.full((height, width), 255, np.uint8)
+				masks = [black] * len(known) + [white] * len(control_frames)
+				if estimator is not None and known:
+					filled, filled_masks = _warp_fill(cfg, estimator, last_input, known[-1], new_inputs, control_frames)
+					frames[len(known):len(known) + len(filled)] = filled
+					masks[len(known):len(known) + len(filled)] = filled_masks
 
-		# the model wants 4k+1 frames; repeat the last control frame to fill up, trim afterwards
-		real = len(frames)
-		pad = padded_length(real) - real
-		frames += [frames[-1]] * pad
-		masks += [white] * pad
+				# the model wants 4k+1 frames; repeat the last control frame to fill up, trim afterwards
+				real = len(frames)
+				pad = padded_length(real) - real
+				frames += [frames[-1]] * pad
+				masks += [white] * pad
 
-		generator = None
-		if cfg.seed is not None:
-			generator = torch.Generator("cpu").manual_seed(cfg.seed + start)
-		result = pipe(
-			video=[Image.fromarray(f) for f in frames],
-			mask=[Image.fromarray(m) for m in masks],
-			reference_images=[Image.fromarray(anchor)] if anchor is not None else None,
-			prompt_embeds=prompt_embeds,
-			negative_prompt_embeds=negative_embeds,
-			conditioning_scale=cfg.control_scale,
-			height=height, width=width, num_frames=len(frames),
-			num_inference_steps=cfg.steps, guidance_scale=cfg.guidance,
-			generator=generator, output_type="np",
-		).frames[0]
-		outputs = (np.clip(result[len(known):real], 0, 1) * 255).round().astype(np.uint8)
+				generator = None
+				if cfg.seed is not None:
+					generator = torch.Generator("cpu").manual_seed(cfg.seed + start)
+				result = pipe(
+					video=[Image.fromarray(f) for f in frames],
+					mask=[Image.fromarray(m) for m in masks],
+					reference_images=[Image.fromarray(anchor)] if anchor is not None else None,
+					prompt_embeds=prompt_embeds,
+					negative_prompt_embeds=negative_embeds,
+					conditioning_scale=cfg.control_scale,
+					height=height, width=width, num_frames=len(frames),
+					num_inference_steps=cfg.steps, guidance_scale=cfg.guidance,
+					generator=generator, output_type="np",
+				).frames[0]
+				outputs = (np.clip(result[len(known):real], 0, 1) * 255).round().astype(np.uint8)
 
-		if cfg.anchor == "first" and anchor is None:
-			anchor = outputs[0]
-			work.save_image("anchor.png", anchor)
-		if cfg.color_fix > 0:
-			reference = anchor if anchor is not None else (work.load(0) if start else outputs[0])
-			outputs = [controls.match_color(frame, reference, cfg.color_fix) for frame in outputs]
-		for offset, frame in enumerate(outputs):
-			work.save(start + offset, frame)
-		work.commit(start + len(outputs))
-		progress.update(len(outputs))
-	progress.close()
-
-	return common.finish(work, output_path, cfg.fps, audio_from=input_path if info.has_audio else None,
-		audio_start=cfg.start, upscale_to=cfg.upscale, upscale_model=cfg.upscale_model)
+				if cfg.anchor == "first" and anchor is None:
+					anchor = outputs[0]
+					work.save_image("anchor.png", anchor)
+				if cfg.color_fix > 0:
+					reference = anchor if anchor is not None else (work.load(0) if start else outputs[0])
+					outputs = [controls.match_color(frame, reference, cfg.color_fix) for frame in outputs]
+				for offset, frame in enumerate(outputs):
+					work.save(start + offset, frame)
+				work.commit(start + len(outputs))
+				for frame in outputs:
+					segment.write(frame)
+				progress.update(len(outputs))
+		except KeyboardInterrupt:
+			pass   # a second interrupt: the window in progress is dropped
+		finally:
+			stop.finishing()   # from here on, interrupts only print a note
+			segment.close()
+			progress.close()
+		return common.finish(work, output_path, cfg.fps, audio_from=input_path if info.has_audio else None,
+			audio_start=cfg.start, upscale_to=cfg.upscale, upscale_model=cfg.upscale_model, complete=not stop.requested)

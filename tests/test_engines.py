@@ -66,6 +66,62 @@ def test_frame_engine_runs_and_resumes(clip, tmp_path):
 	assert len(list(video.read_frames(out, (64, 48)))) == 24
 
 
+def interrupt_at(index, times=1):
+	''' an on_frame hook that interrupts the run `times` times while frame `index` is in progress. '''
+	import signal
+
+	def hook(i, seconds):
+		if i == index:
+			for _ in range(times):
+				signal.raise_signal(signal.SIGINT)
+	return hook
+
+
+@pytest.mark.parametrize("times, done", [(1, 6), (2, 5)])
+def test_frame_engine_stops_cleanly_and_resumes_exactly(clip, tmp_path, times, done):
+	settings = dict(prompt="x", control="canny", short_side=48, max_area=64 * 48, duration=2.0, seed=1,
+		motion_alpha=0.5, feedback_filter="colorlock amount=0.5")
+	whole = RecordingBackend()
+	frame.run(clip, tmp_path / "whole.mp4", frame.FrameConfig(**settings), backend=whole)
+
+	out = tmp_path / "out.mp4"
+	# one interrupt finishes frame 5 first; a second drops it
+	frame.run(clip, out, frame.FrameConfig(**settings), backend=RecordingBackend(), on_frame=interrupt_at(5, times))
+	assert len(list(video.read_frames(out, (64, 48)))) == done
+	resumed = RecordingBackend()
+	frame.run(clip, out, frame.FrameConfig(**settings), backend=resumed)
+	assert len(list(video.read_frames(out, (64, 48)))) == 24
+	# noise, smoothed motion and colorlock carried over: the same frames as the uninterrupted run
+	assert np.array_equal(resumed.noise[0], whole.noise[done])
+	import cv2
+	saved = lambda name: [cv2.imread(str(f)) for f in sorted((tmp_path / f"{name}.work" / "frames").glob("*.png"))]
+	a, b = saved("whole.mp4"), saved("out.mp4")
+	assert len(a) == len(b) == 24 and all(np.array_equal(x, y) for x, y in zip(a, b))
+
+
+def test_vace_engine_stops_after_the_window_in_progress(clip, tmp_path):
+	from types import SimpleNamespace
+
+	def pipe(video, num_frames, **kwargs):
+		return SimpleNamespace(frames=[np.stack([np.asarray(v) for v in video]) / 255.0])
+
+	cfg = vace.VaceConfig(prompt="x", control="gray", max_area=32 * 32, fps=12, chunk_frames=13, overlap=5,
+		steps=1, duration=2.0)
+	out = tmp_path / "out.mp4"
+	calls = []
+
+	def interrupting(**kwargs):
+		calls.append(1)
+		if len(calls) == 1:
+			import signal
+			signal.raise_signal(signal.SIGINT)
+		return pipe(**kwargs)
+	vace.run(clip, out, cfg, pipe=interrupting, embeds=(None, None), control_fn=control.create_control("gray"))
+	assert len(calls) == 1 and len(list(video.read_frames(out, (32, 32)))) == 13
+	vace.run(clip, out, cfg, pipe=pipe, embeds=(None, None), control_fn=control.create_control("gray"))
+	assert len(list(video.read_frames(out, (32, 32)))) == 24
+
+
 class GrayDepth:
 	''' stands in for the depth model: luminance as depth. '''
 

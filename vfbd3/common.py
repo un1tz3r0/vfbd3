@@ -1,8 +1,11 @@
 """
-Bits shared by both engines: device/dtype selection and the final encode step.
+Bits shared by both engines: device/dtype selection, stopping cleanly on an interrupt, and
+the final encode step.
 """
 
 import gc
+import signal
+import threading
 
 from . import video
 
@@ -65,13 +68,63 @@ def load_loras(pipe, specs):
 		pipe.set_adapters(names, scales)
 
 
-def finish(work, output, fps, audio_from=None, audio_start=None, upscale_to=None, upscale_model=None, crf=16):
-	''' encode the work directory's frames to `output`, upscaling on the way if asked. '''
-	frames = work.frames()
-	if upscale_to:
+class Interrupts:
+	''' Ctrl-C, or Colab's "interrupt execution", as a request to stop cleanly. The first one
+	sets `requested`, which the engines check between frames (or windows); the second raises
+	KeyboardInterrupt, dropping the frame in progress. After `finishing()` they only print a
+	note, so the video is written out whole. Signals arrive in the main thread only; elsewhere
+	this does nothing. '''
+
+	def __init__(self, unit="frame"):
+		self.unit, self.count, self.closing, self.installed = unit, 0, False, False
+
+	@property
+	def requested(self):
+		return self.count > 0
+
+	def finishing(self):
+		self.closing = True
+
+	def _handle(self, signum, frame):
+		self.count += 1
+		if self.closing:
+			print("\nwriting the video; one moment", flush=True)
+		elif self.count == 1:
+			print(f"\nstopping after this {self.unit}; interrupt again to stop now", flush=True)
+		else:
+			raise KeyboardInterrupt
+
+	def __enter__(self):
+		if threading.current_thread() is threading.main_thread():
+			# None: a handler not set from Python; put Python's default back afterwards
+			self.previous = signal.getsignal(signal.SIGINT) or signal.default_int_handler
+			signal.signal(signal.SIGINT, self._handle)
+			self.installed = True
+		return self
+
+	def __exit__(self, *exc):
+		if self.installed:
+			signal.signal(signal.SIGINT, self.previous)
+
+
+def finish(work, output, fps, audio_from=None, audio_start=None, upscale_to=None, upscale_model=None, crf=video.CRF,
+		complete=True):
+	''' write `output` from the work directory: its segments joined as they are or, once the
+	run is `complete` and `upscale_to` is asked for, every frame upscaled and encoded again. A
+	run that stopped early is written at working size. '''
+	if not work.done:
+		print("no frames finished; nothing written")
+		return None
+	if upscale_to and complete:
 		from .upscale import Upscaler
 		upscaler = Upscaler(upscale_model) if upscale_model else Upscaler()
-		frames = (upscaler(f, short_side=upscale_to) for f in frames)
-	count = video.write_video(output, frames, fps, audio_from=audio_from, audio_start=audio_start, crf=crf)
+		frames = (upscaler(f, short_side=upscale_to) for f in work.frames())
+		count = video.write_video(output, frames, fps, audio_from=audio_from, audio_start=audio_start, crf=crf)
+	else:
+		video.concat(work.segment_files(fps), output, audio_from=audio_from, audio_start=audio_start)
+		count = work.done
 	print(f"wrote {count} frames to {output}")
+	if not complete:
+		print(f"stopped early{' (written at working size; upscaled once complete)' if upscale_to else ''}: "
+			"run again with the same settings to continue")
 	return output
