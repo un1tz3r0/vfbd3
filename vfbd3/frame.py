@@ -42,6 +42,9 @@ class FrameConfig:
 	motion_estimator: str = "dis"
 	motion_alpha: float = 0.0      # temporal flow smoothing
 	motion_sigma: float = 0.0      # spatial flow smoothing
+	motion_source: str = "image"   # estimate the flow between the input frames, or between their depth maps ("depth")
+	motion_guided: int = 0         # > 0: radius in pixels of depth-edge-preserving flow smoothing (guided filter)
+	motion_guided_eps: float = 1e-3  # depth variance (depth in 0..1) below which a window counts as one surface
 	occlusion: bool = True         # re-generate areas the flow cannot explain (newly revealed ones)
 	occlusion_denoise: float = 1.0 # denoise inside those areas; the rest of the frame gets `denoise`
 	ip_adapter: float = 0.0        # > 0: also feed the warped previous output in as an image prompt
@@ -74,6 +77,8 @@ class FrameConfig:
 			raise ValueError(f"tiny_vae must be encoder or both, got {self.tiny_vae!r}")
 		if self.backend != "sdxl" and (self.reference or self.reference_input or self.ip_adapter):
 			raise ValueError("reference, reference_input and ip_adapter need the sdxl backend")
+		if self.motion_source not in ("image", "depth"):
+			raise ValueError(f"motion_source must be image or depth, got {self.motion_source!r}")
 		if self.noise not in ("warp", "fixed", "random"):
 			raise ValueError(f"noise must be warp, fixed or random, got {self.noise!r}")
 
@@ -87,9 +92,7 @@ def depth_correspondence(depth, estimate, output, frame):
 	''' where each pixel of `output` shows what `frame` shows, and how sure (see
 	motion.correspondence): optical flow between the two images' depth maps, each stretched to
 	its own range, since depth looks alike across a restyle where colour and texture do not. '''
-	maps = [np.repeat(cv2.normalize(d, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)[..., None], 3, axis=2)
-		for d in depth.predict([output, frame])]
-	return motion.correspondence(estimate, *maps)
+	return motion.correspondence(estimate, *map(motion.depth_image, depth.predict([output, frame])))
 
 
 LOOP_STATE = "loop.pkl"
@@ -150,8 +153,12 @@ def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=No
 	backend = backend or backends.create(cfg)
 	backend.visualize = frozenset(show.names) if show.active else frozenset()
 	control_fn = control_fn or controls.create_control(cfg.control)
-	depth = controls.depth_model(control_fn) if cfg.flow_remap > 0 else None
-	compensate = motion.MotionCompensator(cfg.motion_estimator, cfg.motion_alpha, cfg.motion_sigma, cfg.occlusion)
+	depth_aware = cfg.motion_source == "depth" or cfg.motion_guided > 0
+	depth = controls.depth_model(control_fn) if cfg.flow_remap > 0 or depth_aware else None
+	estimator = motion.create_estimator(cfg.motion_estimator)
+	compensate = motion.MotionCompensator(
+		motion.DepthAwareFlow(estimator, depth, cfg.motion_source == "depth", cfg.motion_guided, cfg.motion_guided_eps) if depth_aware else estimator,
+		cfg.motion_alpha, cfg.motion_sigma, cfg.occlusion)
 	scale = getattr(backend, "latent_scale", 8)
 	field = None if cfg.noise == "random" else motion.NoiseField(
 		size[1], size[0], channels=getattr(backend, "latent_channels", 4), block=scale, seed=cfg.seed)
@@ -219,15 +226,15 @@ def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=No
 				else:
 					output = controls.match_color(output, first_output, cfg.color_fix)
 				output = chains["output"](output, **position)
-				if depth is not None:
-					source = depth_correspondence(depth, compensate.estimate, output, frame)
+				if cfg.flow_remap > 0:
+					source = depth_correspondence(depth, estimator, output, frame)
 
 				work.save(index, output)
 				work.commit(index + 1)
 				segment.write(output)
 				state = loop_state(index + 1, field, compensate, source, chains, control_fn, backend)
 				if show.active:
-					if depth is not None:
+					if cfg.flow_remap > 0:
 						corr, conf = source
 					else:
 						corr, spread = getattr(backend, "correspondence", None) or (None, None)

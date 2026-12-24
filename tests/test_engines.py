@@ -404,3 +404,13 @@ def test_upscaler_tiles_match_scale():
 	image = np.random.default_rng(0).integers(0, 255, (60, 80, 3), dtype=np.uint8)
 	assert up.enlarge(image).shape == (60 * up.scale, 80 * up.scale, 3)
 	assert up(image, short_side=90).shape == (90, 120, 3)
+
+
+@pytest.mark.parametrize("source, guided", [("depth", 0), ("image", 4), ("depth", 4)])
+def test_frame_engine_estimates_motion_with_depth(clip, tmp_path, monkeypatch, source, guided):
+	monkeypatch.setattr(control, "depth_model", lambda control_fn: GrayDepth())
+	cfg = frame.FrameConfig(prompt="x", control="canny", short_side=48, max_area=64 * 48, duration=0.5,
+		motion_source=source, motion_guided=guided)
+	backend = RecordingBackend()
+	frame.run(clip, tmp_path / "out.mp4", cfg, backend=backend)
+	assert len(backend.calls) == 6 and all(c["has_feedback"] for c in backend.calls[1:])

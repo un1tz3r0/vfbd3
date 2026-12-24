@@ -81,6 +81,50 @@ def create_estimator(name):
 	return ESTIMATORS[name]()
 
 
+def stretch(depth):
+	''' a depth map stretched to its own range, 0..1 float32: per-frame depth from monocular
+	models is only known up to scale and offset, which this cancels. '''
+	return cv2.normalize(depth.astype(np.float32), None, 0, 1, cv2.NORM_MINMAX)
+
+
+def depth_image(depth):
+	''' `stretch`ed depth as an RGB uint8 image, for the flow estimators. '''
+	return np.repeat((stretch(depth) * 255).astype(np.uint8)[..., None], 3, axis=2)
+
+
+def guided_filter(guide, src, radius, eps):
+	''' He et al.'s guided filter: within each (2 radius + 1)^2 window, `src` (h, w, c) is
+	fitted as a * guide + b. Where the single-channel `guide` is flat (variance << eps) that
+	is a plain local average; across its edges `src` keeps the step. '''
+	box = lambda x: cv2.boxFilter(x, -1, (2 * radius + 1,) * 2)
+	g = guide.astype(np.float32)[..., None]
+	mean_g, mean_s = box(g[..., 0])[..., None], box(src)
+	var_g = box(g[..., 0] * g[..., 0])[..., None] - mean_g * mean_g
+	a = (box(g * src) - mean_g * mean_s) / (var_g + eps)
+	b = mean_s - a * mean_g
+	return (box(a) * g + box(b)).astype(np.float32)
+
+
+class DepthAwareFlow:
+	''' wraps a flow estimator `estimate(a, b)` with depth from `depth.predict` (control.DepthControl).
+
+	`on_depth` estimates the flow between the two frames' depth maps instead of the
+	frames: smooth within surfaces and sharp at their outlines, but blind to motion along a
+	surface of even depth (a pan across a wall). `radius` > 0 then smooths the flow with a
+	guided filter steered by `a`'s depth (the grid the flow lives on), averaging vectors
+	within a surface but not across a depth edge; `eps` is the depth variance (depth stretched
+	to 0..1) below which a window counts as one surface. '''
+
+	def __init__(self, estimate, depth, on_depth=False, radius=0, eps=1e-3):
+		self.estimate, self.depth = estimate, depth
+		self.on_depth, self.radius, self.eps = on_depth, radius, eps
+
+	def __call__(self, a, b):
+		da, db = self.depth.predict([a, b])
+		flow = self.estimate(depth_image(da), depth_image(db)) if self.on_depth else self.estimate(a, b)
+		return guided_filter(stretch(da), flow, self.radius, self.eps) if self.radius > 0 else flow
+
+
 def warp(image, flow, border=cv2.BORDER_REPLICATE):
 	''' sample `image` at positions displaced by `flow`: out[y, x] = image[y + dy, x + dx]. '''
 	h, w = flow.shape[:2]

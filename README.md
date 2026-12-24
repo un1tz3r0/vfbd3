@@ -113,6 +113,19 @@ input; `--reference-input 0` turns it off. `--reference-adain` matches feature s
 previous output, which holds colour. The old `refxl` recipe: `--feedthrough 1 --denoise 0.5
 --reference 1 --reference-adain 0.5`. It costs one extra UNet pass per step.
 
+### Depth-aware motion
+
+Everything that moves the previous output (feedback warp, `--reference-warp`, flow remap, the
+noise field) follows the estimated motion, so its noise shows up as smear and shimmer.
+`--motion-guided R` smooths the flow with a guided filter (radius R px, try 8) steered by the
+input's depth map: vectors are averaged within a surface but not across a depth edge, unlike
+`--motion-sigma`'s plain blur. `--motion-guided-eps` (0.001) is the depth variance, depth
+stretched to 0..1, below which a window counts as one surface. `--motion-source depth`
+estimates the flow between the frames' depth maps instead of the frames: smooth and
+edge-aligned, but blind to motion along an even-depth surface such as a pan across a wall.
+The two combine, and share the depth model and its per-frame estimate with the control and
+flow remap.
+
 ### Flow remap
 
 `--flow-remap` (experimental, any backend) finds, for each output pixel, where the input frame

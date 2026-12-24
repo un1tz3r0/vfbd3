@@ -144,6 +144,20 @@ def test_motion_compensation_follows_a_shift(estimator):
 	assert error < unwarped * 0.25
 
 
+def test_guided_filter_smooths_within_surfaces_but_not_across_depth_edges():
+	rng = np.random.default_rng(0)
+	depth = np.zeros((64, 64), np.float32)
+	depth[:, 32:] = 1.0                               # a near surface on the right
+	truth = np.zeros((64, 64, 2), np.float32)
+	truth[:, 32:] = (4.0, -2.0)                       # moving differently from the far one
+	noisy = truth + rng.normal(0, 1.0, truth.shape).astype(np.float32)
+	error = lambda flow, cols=slice(None): np.abs(flow - truth)[:, cols].mean()
+	guided = motion.guided_filter(depth, noisy, 6, 1e-3)
+	assert error(guided) < error(noisy) / 4
+	edge = slice(26, 38)
+	assert error(guided, edge) < error(cv2.GaussianBlur(noisy, (0, 0), 3), edge) / 4
+
+
 def test_occlusion_mask_flags_inconsistent_flow():
 	flow = np.zeros((32, 32, 2), np.float32)
 	assert motion.occlusion_mask(flow, flow).sum() == 0

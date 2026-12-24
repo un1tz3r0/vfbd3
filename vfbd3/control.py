@@ -9,6 +9,7 @@ pidi, lineart, lineart_anime, mlsd, pose, normalbae) are loaded only when asked 
 `pip install controlnet_aux`.
 """
 
+import hashlib
 import inspect
 
 import cv2
@@ -32,9 +33,21 @@ class DepthControl:
 		self.batch_size = batch_size
 		self.range_smoothing = range_smoothing
 		self.lo = self.hi = None
+		self.cache, self.cache_size = {}, 8
 
 	def predict(self, frames):
-		''' the model's raw float depth maps (larger = nearer), at the frames' size. Keeps no state. '''
+		''' the model's raw float depth maps (larger = nearer), at the frames' size. The last
+		`cache_size` results are remembered by frame content, so the control, the motion
+		estimate and the flow remap share one inference per frame. Treat the maps as read-only. '''
+		keys = [(f.shape, hashlib.blake2b(np.ascontiguousarray(f), digest_size=16).digest()) for f in frames]
+		todo = {k: f for k, f in zip(keys, frames) if k not in self.cache}
+		self.cache.update(zip(todo, self._infer(list(todo.values()))))
+		out = [self.cache[k] for k in keys]
+		while len(self.cache) > self.cache_size:
+			self.cache.pop(next(iter(self.cache)))
+		return out
+
+	def _infer(self, frames):
 		torch = self.torch
 		out = []
 		for i in range(0, len(frames), self.batch_size):
