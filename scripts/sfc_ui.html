@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>vfbd3 on SF Compute</title>
+<style>
+:root {
+	--surface: #fafafa; --card: #ffffff; --text: #1d1d1f; --muted: #6b6b70; --line: #e3e3e6;
+	--accent: #1d1d1f; --on-accent: #ffffff;
+	--shadow: 0 1px 2px rgb(0 0 0 / .06), 0 2px 8px rgb(0 0 0 / .05);
+	font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+	color-scheme: light;
+}
+:root[data-theme="dark"] {
+	--surface: #121214; --card: #1c1c1f; --text: #ececee; --muted: #9a9aa1; --line: #2c2c31;
+	--accent: #ececee; --on-accent: #121214;
+	--shadow: 0 1px 2px rgb(0 0 0 / .4), 0 2px 10px rgb(0 0 0 / .3);
+	color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--surface); color: var(--text); min-height: 100vh; }
+header { display: grid; grid-template-columns: 1fr auto auto; gap: 12px; align-items: center;
+	padding: 12px 20px; background: var(--card); box-shadow: var(--shadow); position: sticky; top: 0; z-index: 1; }
+header h1 { font-size: 16px; font-weight: 600; margin: 0; }
+#node { color: var(--muted); font-variant-numeric: tabular-nums; }
+main { display: grid; grid-template-columns: minmax(300px, 380px) 1fr; grid-template-rows: auto 1fr;
+	grid-template-areas: "form preview" "form log"; gap: 16px; padding: 16px 20px; }
+@media (max-width: 860px) { main { grid-template-columns: 1fr; grid-template-areas: "form" "preview" "log"; } }
+form { display: grid; gap: 12px; }
+label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+input, select, textarea { font: inherit; color: var(--text); background: transparent; border: 1px solid var(--line);
+	border-radius: 8px; padding: 8px 10px; }
+textarea { min-height: 120px; resize: vertical; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.check { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--text); }
+.buttons { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; font: inherit; font-weight: 500; border-radius: 8px; padding: 8px 12px; cursor: pointer;
+	border: 1px solid var(--line); background: var(--card); color: var(--text); }
+button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+button:disabled { opacity: .45; cursor: default; }
+button.icon { padding: 6px; border-radius: 50%; }
+svg.i { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#status { color: var(--muted); font-size: 13px; min-height: 1.4em; }
+#help-button { anchor-name: --help; }
+.tools { display: flex; gap: 4px; }
+#help { position-anchor: --help; inset: auto; top: anchor(bottom); right: anchor(right); margin: 8px 0 0;
+	max-width: 360px; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--card);
+	color: var(--text); box-shadow: var(--shadow); }
+#help p { margin: 0 0 8px; } #help code { font-size: 12px; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position: absolute" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+	<symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor"/></symbol>
+	<symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"/></symbol>
+	<symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></symbol>
+	<symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
+</svg>
+
+<template id="card-template">
+	<style>
+		:host { display: grid; grid-template-rows: auto 1fr; background: var(--card); border-radius: 12px;
+			box-shadow: var(--shadow); overflow: hidden; min-height: 0; }
+		header { display: flex; justify-content: space-between; align-items: center; gap: 8px;
+			padding: 10px 16px; border-bottom: 1px solid var(--line); font-weight: 600; }
+		::slotted([slot="meta"]) { color: var(--muted); font-weight: 400; font-size: 12px; font-variant-numeric: tabular-nums; }
+		.body { padding: 16px; min-height: 0; overflow: auto; }
+	</style>
+	<header><slot name="title"></slot><slot name="meta"></slot></header>
+	<div class="body"><slot></slot></div>
+</template>
+
+<header>
+	<h1>vfbd3 on SF Compute</h1>
+	<span id="node">node: unknown</span>
+	<span class="tools">
+		<button class="icon" id="help-button" popovertarget="help" title="Help"><svg class="i"><use href="#i-help"/></svg></button>
+		<button class="icon" id="theme" title="Light or dark"><svg class="i"><use href="#i-theme"/></svg></button>
+	</span>
+</header>
+<div id="help" popover>
+	<p><b>Trial</b> renders the first seconds without <code>--upscale</code> to <code>&lt;output&gt;.trial.mp4</code>, so you can judge the settings for cents.</p>
+	<p><b>Render</b> does the whole clip. Rendering the same output again resumes it.</p>
+	<p><b>Stop</b> once finishes the frame in progress and still downloads what was made; twice stops at once; three times stops waiting.</p>
+	<p>The node is stopped after every render, so it bills only while it works.</p>
+</div>
+
+<main>
+	<sfc-card style="grid-area: form">
+		<span slot="title">Job</span>
+		<form id="job">
+			<div class="row">
+				<label>Engine <select name="engine"><option>frame</option><option>vace</option></select></label>
+				<label>Trial seconds <input name="trial" type="number" min="0.5" step="0.5" value="2"></label>
+			</div>
+			<label>Input video (local path or URL) <input name="input" required></label>
+			<label>Output video (local path) <input name="output" required value="out.mp4"></label>
+			<label>vfbd3 options <textarea name="args" spellcheck="false">--prompt "a colorful murakami mural" --fast lightning</textarea></label>
+			<label>vfbd3 commit, branch or tag <input name="ref" value="main"></label>
+			<label class="check"><input type="checkbox" name="keep"> Keep the node running afterwards</label>
+			<div class="buttons">
+				<button type="button" id="trial"><svg class="i"><use href="#i-play"/></svg> Trial</button>
+				<button type="button" id="render" class="primary"><svg class="i"><use href="#i-play"/></svg> Render</button>
+				<button type="button" id="stop" disabled><svg class="i"><use href="#i-stop"/></svg> Stop</button>
+			</div>
+			<div id="status"></div>
+		</form>
+	</sfc-card>
+	<sfc-card style="grid-area: preview">
+		<span slot="title">Preview</span><span slot="meta" id="progress"></span>
+		<sfc-preview id="preview"></sfc-preview>
+	</sfc-card>
+	<sfc-card style="grid-area: log">
+		<span slot="title">Log</span>
+		<sfc-log id="log"></sfc-log>
+	</sfc-card>
+</main>
+
+<script>
+//<![CDATA[
+class SfcCard extends HTMLElement {
+	constructor() {
+		super();
+		this.attachShadow({ mode: "open" }).append(document.getElementById("card-template").content.cloneNode(true));
+	}
+}
+
+class SfcLog extends HTMLElement {
+	#pre;
+	constructor() {
+		super();
+		const root = this.attachShadow({ mode: "open" });
+		root.innerHTML = `<style>:host{display:block;height:100%}pre{margin:0;font:12px/1.5 ui-monospace,Menlo,monospace;
+			white-space:pre-wrap;word-break:break-all;max-height:40vh;overflow:auto}</style><pre></pre>`;
+		this.#pre = root.querySelector("pre");
+	}
+	set text(value) { this.#pre.textContent = ""; this.add(value); }
+	add(chunk) {
+		const pinned = this.#pre.scrollTop + this.#pre.clientHeight >= this.#pre.scrollHeight - 8;
+		// tqdm rewrites its line with \r: keep only the last rewrite of each line
+		const text = (this.#pre.textContent + chunk).split("\n").map(line => line.split("\r").filter(Boolean).at(-1) ?? "").join("\n");
+		this.#pre.textContent = text.slice(-200000);
+		if (pinned) this.#pre.scrollTop = this.#pre.scrollHeight;
+	}
+}
+
+class SfcPreview extends HTMLElement {
+	#img; #empty;
+	constructor() {
+		super();
+		const root = this.attachShadow({ mode: "open" });
+		root.innerHTML = `<style>:host{display:grid;place-items:center;min-height:200px}
+			img{max-width:100%;max-height:55vh;border-radius:6px;display:none}p{color:var(--muted)}</style>
+			<img alt="latest preview"><p>No preview yet. It appears after the first frame.</p>`;
+		[this.#img, this.#empty] = root.querySelectorAll("img, p");
+	}
+	refresh(stamp) {
+		if (!stamp) return;
+		this.#img.src = `/preview.jpg?t=${stamp}`;
+		this.#img.style.display = "block";
+		this.#empty.style.display = "none";
+	}
+}
+
+customElements.define("sfc-card", SfcCard);
+customElements.define("sfc-log", SfcLog);
+customElements.define("sfc-preview", SfcPreview);
+
+const $ = id => document.getElementById(id);
+const form = $("job"), log = $("log"), preview = $("preview");
+
+const theme = localStorage.getItem("theme") ?? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+document.documentElement.dataset.theme = theme;
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", e => {
+	if (!localStorage.getItem("theme")) document.documentElement.dataset.theme = e.matches ? "dark" : "light";
+});
+$("theme").onclick = () => {
+	const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+	document.documentElement.dataset.theme = next;
+	localStorage.setItem("theme", next);
+};
+
+for (const field of form.elements) if (field.name) {
+	const saved = localStorage.getItem(`job.${field.name}`);
+	if (saved !== null) field.type === "checkbox" ? field.checked = saved === "true" : field.value = saved;
+	field.addEventListener("change", () => localStorage.setItem(`job.${field.name}`, field.type === "checkbox" ? field.checked : field.value));
+}
+
+const status = text => $("status").textContent = text;
+const running = on => { $("trial").disabled = $("render").disabled = on; $("stop").disabled = !on; };
+
+async function post(path, body) {
+	const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) });
+	if (!r.ok) status(await r.text());
+	return r.ok;
+}
+
+function start(trial) {
+	if (!form.reportValidity()) return;
+	const spec = Object.fromEntries(new FormData(form));
+	spec.keep = form.elements.keep.checked;
+	spec.trial = trial ? spec.trial : null;
+	log.text = "";
+	post("/render", spec);
+}
+$("trial").onclick = () => start(true);
+$("render").onclick = () => start(false);
+$("stop").onclick = () => post("/interrupt");
+
+function progress({ done, minutes, rate } = {}) {
+	if (done === undefined) return;
+	const cost = rate ? ` · about $${(minutes * rate).toFixed(2)}` : "";
+	$("progress").textContent = `${done} frames · ${minutes.toFixed(1)} min${cost}`;
+}
+
+const events = new EventSource("/events");
+const on = (kind, fn) => events.addEventListener(kind, e => fn(JSON.parse(e.data)));
+on("snapshot", s => { status(s.status); log.text = s.log; preview.refresh(s.preview); progress(s.progress); running(s.running); });
+on("status", status);
+on("log", chunk => log.add(chunk));
+on("preview", stamp => preview.refresh(stamp));
+on("progress", progress);
+on("running", running);
+on("node", n => $("node").textContent = `node: ${n.status}${n.rate ? ` · $${n.rate}/min` : ""}`);
+on("error", text => status(`Error: ${text}`));
+on("result", path => status(path ? `Saved ${path}` : "Finished without a video"));
+//]]>
+</script>
+</body>
+</html>

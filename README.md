@@ -20,6 +20,12 @@ Open `notebooks/vfbd3_colab.ipynb` in Colab with a T4 (or better) runtime. Keep 
 Drive: frames are saved to `<output>.work/` as they finish, and re-running a cell after a
 disconnect continues from the last finished frame.
 
+## SF Compute
+
+`scripts/sfc.py` renders on an H100 rented by the minute from SF Compute Autoresearch: it
+uploads the clip, runs vfbd3 there with a live preview, downloads the video and stops the node.
+See [scripts/README-sfc.md](scripts/README-sfc.md).
+
 ## Stopping and resuming
 
 An interrupt (Ctrl-C, or Colab's stop button / Runtime → Interrupt execution) lets the frame in
