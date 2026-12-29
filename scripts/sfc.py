@@ -257,7 +257,10 @@ class Job:
 			if "--upscale" in args:
 				i = args.index("--upscale")
 				del args[i:i + 2]
-			if "--duration" not in args:
+			if "--duration" in args:   # the trial's length wins unless the run is shorter still
+				i = args.index("--duration") + 1
+				args[i] = f"{min(self.trial, float(args[i])):g}"
+			else:
 				args += ["--duration", f"{self.trial:g}"]
 			args += ["--restart"] * ("--restart" not in args)
 		return args

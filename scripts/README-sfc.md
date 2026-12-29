@@ -34,7 +34,7 @@ scripts/sfc.py render frame in.mp4 out.mp4 -- --prompt "murakami mural" --fast l
 scripts/sfc.py ui        # the same from http://127.0.0.1:8765/
 ```
 
-`--trial` renders the first 2 seconds (`--trial 5` for 5) without `--upscale` to `out.trial.mp4`,
+`--trial` renders the first 2 seconds (`--trial 5` for 5, counted from `--start`) without `--upscale` to `out.trial.mp4`,
 so you can judge the settings first. The live preview is written to `out.preview.jpg` as the run
 goes. Open it in any viewer that reloads changed files, or use `ui`, which shows it on the page.
 
