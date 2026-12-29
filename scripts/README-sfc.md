@@ -60,8 +60,8 @@ Each command goes through the HTTP API with the token:
 
 - **Prepare.** Create or wake the node. Copy `sfc_node.py` onto it. Install vfbd3 at the commit
   `--ref` points to (default `main`) unless that commit is already installed.
-- **Upload.** The input goes to `~/inputs/<hash>.mp4`, once per content hash, in 4 MiB parts. A
-  URL is downloaded by the node instead.
+- **Upload.** The input goes to `~/inputs/<hash>.mp4`, once per content hash, in 4 MiB parts, up
+  to 256 MiB. Cut and shrink a bigger clip with ffmpeg first. A URL is downloaded by the node instead.
 - **Run.** `vfbd3 <engine>` runs detached under `sfc_node.py run`, in `~/runs/<name>/`. The client
   polls `sfc_node.py peek` every few seconds for new log text, the frame count and a shrunken
   preview.

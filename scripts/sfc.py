@@ -45,6 +45,7 @@ REPO = "un1tz3r0/vfbd3"
 EXTRAS = "upscale,aux,flux,youtube"
 HERE = pathlib.Path(__file__).resolve().parent
 PART = 4 << 20   # max_write_file_bytes: one write_file call, or one part of a chunked upload
+MAX_UPLOAD = 256 << 20   # max_chunked_write_bytes: the largest file a chunked upload can assemble
 POLL = 4.0
 
 
@@ -305,6 +306,9 @@ async def upload_input(node, source):
 		if code:
 			raise RuntimeError(f"download failed: {err}")
 		return f"{node.home}/{out.strip().splitlines()[-1]}"
+	if (size := pathlib.Path(source).stat().st_size) > MAX_UPLOAD:
+		raise RuntimeError(f"{source} is {size >> 20} MiB; uploads stop at {MAX_UPLOAD >> 20} MiB. Cut the part you "
+			"want and scale it to the working size first, e.g. ffmpeg -ss START -i IN -t SECONDS -vf scale=-2:720 OUT")
 	data = pathlib.Path(source).read_bytes()
 	remote = f"inputs/{hashlib.sha256(data).hexdigest()[:16]}{pathlib.Path(source).suffix}"
 	if (await node.sh(f"test -s {remote}"))[0]:
