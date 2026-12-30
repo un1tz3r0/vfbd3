@@ -3,7 +3,7 @@
 Render vfbd3 jobs on an SF Compute Autoresearch H100, billed by the minute, from this machine.
 
 	scripts/sfc.py render frame in.mp4 out.mp4 --trial -- --prompt "murakami mural" --fast lightning
-	scripts/sfc.py render vace in.mp4 out.mp4 -- --prompt "a colorful mural" --upscale 720
+	scripts/sfc.py render vace in.mp4 out.mp4 -- --prompt "a colorful mural"
 	scripts/sfc.py render frame in.mp4 out.mp4 --stream -- --prompt "a colorful mural"
 	scripts/sfc.py attach out          # follow a run started with --detach, or one whose client died
 	scripts/sfc.py fetch out           # download a finished run's video (wakes the node)
@@ -105,7 +105,7 @@ class Client:
 
 
 def rate_per_min(state):
-	''' the node's price per minute, from rate.node_per_min ("$0.0594/min" or a number). '''
+	''' the node's price per minute, from rate.node_per_min ("$0.066/min" or a number). '''
 	value = (state.get("rate") or {}).get("node_per_min")
 	match = re.search(r"\d+(?:\.\d+)?", str(value or ""))
 	return float(match.group()) if match else None

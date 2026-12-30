@@ -30,7 +30,7 @@
 
 ```sh
 scripts/sfc.py render frame in.mp4 out.mp4 --trial -- --prompt "murakami mural" --fast lightning
-scripts/sfc.py render frame in.mp4 out.mp4 -- --prompt "murakami mural" --fast lightning --upscale 1080
+scripts/sfc.py render frame in.mp4 out.mp4 -- --prompt "murakami mural" --fast lightning
 scripts/sfc.py ui        # the same from http://127.0.0.1:8765/
 ```
 
@@ -46,7 +46,7 @@ follows it later, and `fetch out` downloads a finished one.
 ### Streaming
 
 ```sh
-scripts/sfc.py render frame in.mp4 out.mp4 --stream -- --prompt "murakami mural" --upscale 1080
+scripts/sfc.py render frame in.mp4 out.mp4 --stream -- --prompt "murakami mural"
 scripts/sfc.py render frame in.mp4 out.mp4 --stream --buffer-frames 200 --buffer-size 2G -- --prompt "murakami mural"
 ```
 
@@ -62,7 +62,8 @@ file, and `ffmpeg` and `ffprobe` here.
   frames stay on the node in either case, as they do without `--stream`, for resuming.
 - **Format.** Frames travel as high-quality JPEG. `--frame-format png` is lossless and several times
   bigger.
-- **Upscaling** is done frame by frame. `--defer-upscale` after the `--` does it in a second pass,
+- **Upscaling** is off unless you add `--upscale SIZE` after the `--`, and is then done frame by
+  frame. Adding `--defer-upscale` too does it in a second pass,
   which needs less GPU memory, and the output then only comes back during that pass.
 - **Connection lost?** It connects again and carries on. If this machine is gone for 2 minutes and
   vfbd3 has run out of frames, the run stops and then the node. If all the input was sent, it
@@ -73,11 +74,11 @@ file, and `ffmpeg` and `ffprobe` here.
 
 ## What it costs
 
-A 1× H100 lists at $0.0594/min ($3.56/hr). Fridays are 33% off and weekends 20% off (US
+A 1× H100 lists at $0.066/min ($3.96/hr). Fridays are 15% off and weekends 10% off (US
 Pacific). You pay from the moment the node is ready until it stops, and nothing while it waits
 in the queue. The script stops the node when the run ends. If the script dies, the run stops
 the node itself a minute after it ends, and an idle node stops on its own after 15 minutes
-anyway (at most $0.89). A stopped node's disk keeps the models and the installed vfbd3. Disk
+anyway (at most $0.99). A stopped node's disk keeps the models and the installed vfbd3. Disk
 storage is free until 2027-01-12, and after that the first 250 GiB per organization stay free.
 `scripts/sfc.py status` shows the node and its rate without waking it.
 
