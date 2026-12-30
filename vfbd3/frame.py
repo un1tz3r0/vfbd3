@@ -67,6 +67,7 @@ class FrameConfig:
 	duration: float | None = None
 	upscale: int | None = None
 	upscale_model: str | None = None
+	defer_upscale: bool = False    # upscale in a second pass, instead of each frame as it is made
 	restart: bool = False
 
 	def __post_init__(self):
@@ -146,7 +147,9 @@ def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=No
 	info = video.probe(input_path)
 	fps = cfg.fps or info.fps
 	size = video.fit_size(info.width, info.height, short_side=cfg.short_side, max_area=cfg.max_area, multiple=16)
-	work = video.Workdir(output_path, f"frame {input_path} {size[0]}x{size[1]}@{fps}", restart=cfg.restart)
+	work = common.workdir(output_path, f"frame {input_path} {size[0]}x{size[1]}@{fps}", cfg)
+	total = max(1, int((cfg.duration or info.duration) * fps))
+	video.request_frames(input_path, size, fps=cfg.fps, start=cfg.start, duration=cfg.duration, rate=fps, total=total)
 	print(f"frame: {info.width}x{info.height} -> {size[0]}x{size[1]} at {fps:g} fps, resuming at frame {work.done}")
 
 	show = previews.Preview(cfg.preview, cfg.preview_panels, on_preview)
@@ -166,7 +169,7 @@ def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=No
 		name: filters.parse_video_filter_spec(getattr(cfg, f"{name}_filter"), fps=fps)
 		for name in ("input", "feedback", "control", "output")}
 
-	total = max(1, int((cfg.duration or info.duration) * fps))
+	common.upscale_as_we_go(work, cfg)
 	prev_input = prev_output = first_output = None
 	source = None   # with flow remap: (where each pixel of the previous output is in the previous input, confidence)
 	if work.done:
@@ -182,7 +185,8 @@ def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=No
 
 	state = None
 	with common.Interrupts("frame") as stop:
-		frames_in = video.read_frames(input_path, size, fps=cfg.fps, start=cfg.start, duration=cfg.duration)
+		frames_in = video.read_frames(input_path, size, fps=cfg.fps, start=cfg.start, duration=cfg.duration,
+			stop=lambda: stop.requested)
 		segment = work.segment(fps)
 		try:
 			for index, frame in enumerate(tqdm(frames_in, total=total, unit="frame")):
@@ -229,9 +233,9 @@ def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=No
 				if cfg.flow_remap > 0:
 					source = depth_correspondence(depth, estimator, output, frame)
 
-				work.save(index, output)
-				work.commit(index + 1)
-				segment.write(output)
+				final = work.add(index, output)
+				work.commit_added(index + 1)
+				segment.write(final)
 				state = loop_state(index + 1, field, compensate, source, chains, control_fn, backend)
 				if show.active:
 					if cfg.flow_remap > 0:
@@ -257,5 +261,5 @@ def run(input_path, output_path, cfg, backend=None, control_fn=None, on_frame=No
 			segment.close()
 		if state is not None:
 			work.save_pickle(LOOP_STATE, state)
-		return common.finish(work, output_path, fps, audio_from=input_path if info.has_audio else None,
-			audio_start=cfg.start, upscale_to=cfg.upscale, upscale_model=cfg.upscale_model, complete=not stop.requested)
+		return common.finish(work, output_path, fps, cfg, audio_from=input_path if info.has_audio else None,
+			complete=not stop.requested)

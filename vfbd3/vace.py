@@ -64,6 +64,7 @@ class VaceConfig:
 	duration: float | None = None
 	upscale: int | None = None     # short side of the final video, e.g. 720 or 1080
 	upscale_model: str | None = None
+	defer_upscale: bool = False    # upscale in a second pass, instead of each frame as it is made
 	restart: bool = False
 
 	def __post_init__(self):
@@ -171,7 +172,9 @@ def run(input_path, output_path, cfg, pipe=None, embeds=None, control_fn=None):
 	info = video.probe(input_path)
 	size = video.fit_size(info.width, info.height, max_area=cfg.max_area, multiple=16)
 	width, height = size
-	work = video.Workdir(output_path, f"vace {input_path} {width}x{height}@{cfg.fps}", restart=cfg.restart)
+	work = common.workdir(output_path, f"vace {input_path} {width}x{height}@{cfg.fps}", cfg)
+	total = int((cfg.duration or info.duration) * cfg.fps)
+	video.request_frames(input_path, size, fps=cfg.fps, start=cfg.start, duration=cfg.duration, rate=cfg.fps, total=total)
 	print(f"vace: {info.width}x{info.height} -> {width}x{height} at {cfg.fps} fps, resuming at frame {work.done}")
 
 	if pipe is None:
@@ -186,9 +189,10 @@ def run(input_path, output_path, cfg, pipe=None, embeds=None, control_fn=None):
 	elif cfg.anchor == "first":
 		anchor = work.load_image("anchor.png")
 
-	total = int((cfg.duration or info.duration) * cfg.fps)
-	frames_in = video.read_frames(input_path, size, fps=cfg.fps, start=cfg.start, duration=cfg.duration)
+	common.upscale_as_we_go(work, cfg)
 	with common.Interrupts("window") as stop:
+		frames_in = video.read_frames(input_path, size, fps=cfg.fps, start=cfg.start, duration=cfg.duration,
+			stop=lambda: stop.requested)
 		progress = tqdm(total=total, initial=work.done, unit="frame")
 		segment = work.segment(cfg.fps)
 		try:
@@ -234,10 +238,9 @@ def run(input_path, output_path, cfg, pipe=None, embeds=None, control_fn=None):
 				if cfg.color_fix > 0:
 					reference = anchor if anchor is not None else (work.load(0) if start else outputs[0])
 					outputs = [controls.match_color(frame, reference, cfg.color_fix) for frame in outputs]
-				for offset, frame in enumerate(outputs):
-					work.save(start + offset, frame)
-				work.commit(start + len(outputs))
-				for frame in outputs:
+				finals = [work.add(start + offset, frame) for offset, frame in enumerate(outputs)]
+				work.commit_added(start + len(outputs))
+				for frame in finals:
 					segment.write(frame)
 				progress.update(len(outputs))
 		except KeyboardInterrupt:
@@ -246,5 +249,5 @@ def run(input_path, output_path, cfg, pipe=None, embeds=None, control_fn=None):
 			stop.finishing()   # from here on, interrupts only print a note
 			segment.close()
 			progress.close()
-		return common.finish(work, output_path, cfg.fps, audio_from=input_path if info.has_audio else None,
-			audio_start=cfg.start, upscale_to=cfg.upscale, upscale_model=cfg.upscale_model, complete=not stop.requested)
+		return common.finish(work, output_path, cfg.fps, cfg, audio_from=input_path if info.has_audio else None,
+			complete=not stop.requested)

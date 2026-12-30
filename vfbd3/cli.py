@@ -7,7 +7,7 @@ import click
 
 def shared_options(fn):
 	for option in reversed([
-		click.argument("input_video", type=click.Path(exists=True, dir_okay=False)),
+		click.argument("input_video", type=click.Path(exists=True)),   # a video file, or a frame folder (stream.py)
 		click.argument("output_video", type=click.Path(dir_okay=False)),
 		click.option("--prompt", required=True, help="what the output should look like"),
 		click.option("--negative-prompt", default=None, help="what to steer away from"),
@@ -23,6 +23,7 @@ def shared_options(fn):
 		click.option("--duration", type=float, default=None, help="seconds to process"),
 		click.option("--upscale", type=int, default=None, help="short side of the final video in pixels (e.g. 720, 1080), reached with a super-resolution model"),
 		click.option("--upscale-model", default=None, help="super-resolution checkpoint path or URL (default: Real-ESRGAN x2plus)"),
+		click.option("--defer-upscale", is_flag=True, help="with --upscale: upscale in a second pass after the last frame, which needs less GPU memory, instead of each frame as it is made"),
 		click.option("--restart", is_flag=True, help="discard frames from an earlier interrupted run instead of resuming"),
 	]):
 		fn = option(fn)

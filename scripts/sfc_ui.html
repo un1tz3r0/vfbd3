@@ -85,6 +85,7 @@ svg.i { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-widt
 	<p><b>Trial</b> renders the first seconds without <code>--upscale</code> to <code>&lt;output&gt;.trial.mp4</code>, so you can judge the settings for cents.</p>
 	<p><b>Render</b> does the whole clip. Rendering the same output again resumes it.</p>
 	<p><b>Stop</b> once finishes the frame in progress and still downloads what was made; twice stops at once; three times stops waiting.</p>
+	<p><b>Stream</b> sends frames as they are needed and shows input and output side by side as they come back. The buffer limits cap the input frames waiting on the node's disk.</p>
 	<p>The node is stopped after every render, so it bills only while it works.</p>
 </div>
 
@@ -100,6 +101,11 @@ svg.i { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-widt
 			<label>Output video (local path) <input name="output" required value="out.mp4"></label>
 			<label>vfbd3 options <textarea name="args" spellcheck="false">--prompt "a colorful murakami mural" --fast lightning</textarea></label>
 			<label>vfbd3 commit, branch or tag <input name="ref" value="main"></label>
+			<label class="check"><input type="checkbox" name="stream"> Stream the frames instead of uploading the file</label>
+			<div class="row">
+				<label>Buffer limit, frames <input name="buffer_frames" type="number" min="1" placeholder="none"></label>
+				<label>Buffer limit, size <input name="buffer_size" placeholder="none, or e.g. 2G"></label>
+			</div>
 			<label class="check"><input type="checkbox" name="keep"> Keep the node running afterwards</label>
 			<div class="buttons">
 				<button type="button" id="trial"><svg class="i"><use href="#i-play"/></svg> Trial</button>
@@ -202,27 +208,34 @@ function start(trial) {
 	if (!form.reportValidity()) return;
 	const spec = Object.fromEntries(new FormData(form));
 	spec.keep = form.elements.keep.checked;
+	spec.stream = form.elements.stream.checked;
 	spec.trial = trial ? spec.trial : null;
 	log.text = "";
+	frames = {};
 	post("/render", spec);
 }
 $("trial").onclick = () => start(true);
 $("render").onclick = () => start(false);
 $("stop").onclick = () => post("/interrupt");
 
-function progress({ done, minutes, rate } = {}) {
+let last = {}, frames = {};
+function progress(update = {}) {
+	last = { ...last, ...update };
+	const { done, minutes, rate } = last;
 	if (done === undefined) return;
 	const cost = rate ? ` · about $${(minutes * rate).toFixed(2)}` : "";
-	$("progress").textContent = `${done} frames · ${minutes.toFixed(1)} min${cost}`;
+	const count = frames.total ? `${frames.sent} of ${frames.total} sent · ${frames.done} rendered · ${frames.returned} back` : `${done} frames`;
+	$("progress").textContent = `${count} · ${minutes.toFixed(1)} min${cost}`;
 }
 
 const events = new EventSource("/events");
 const on = (kind, fn) => events.addEventListener(kind, e => fn(JSON.parse(e.data)));
-on("snapshot", s => { status(s.status); log.text = s.log; preview.refresh(s.preview); progress(s.progress); running(s.running); });
+on("snapshot", s => { status(s.status); log.text = s.log; preview.refresh(s.preview); frames = s.frames; progress(s.progress); running(s.running); });
 on("status", status);
 on("log", chunk => log.add(chunk));
 on("preview", stamp => preview.refresh(stamp));
 on("progress", progress);
+on("frames", value => { frames = value; progress(); });
 on("running", running);
 on("node", n => $("node").textContent = `node: ${n.status}${n.rate ? ` · $${n.rate}/min` : ""}`);
 on("error", text => status(`Error: ${text}`));

@@ -37,8 +37,11 @@ Each run also encodes its frames into an mp4 segment in `<output>.work/segments/
 made, and the output is those segments joined without re-encoding. Every segment starts on a
 keyframe, so the joins don't show and writing the output takes seconds. If a run is killed
 outright (a disconnect), its unfinished segment is discarded and those frames are encoded again
-from the saved images. A stopped run is written at working size; `--upscale` applies once the
-whole clip is done.
+from the saved images.
+
+`--upscale` enlarges each frame as it is made, so a stopped run is written upscaled too. With
+`--defer-upscale` it happens in a second pass once the whole clip is done, which needs less GPU
+memory while generating; a run stopped before that is written at working size.
 
 When a `frame` run stops cleanly it also saves what the loop carries from frame to frame
 (`loop.pkl`): the noise field, the smoothed motion, the flow-remap correspondence, the filters'
