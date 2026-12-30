@@ -19,6 +19,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from . import stream
+
 
 @dataclass
 class VideoInfo:
@@ -36,11 +38,20 @@ def _fraction(s):
 
 
 def probe(path):
-	''' size (as displayed, i.e. after rotation metadata), fps, duration and audio presence. '''
+	''' size (as displayed, i.e. after rotation metadata), fps, duration and audio presence. A
+	frame folder (see stream.py) reports its source's, without the audio. '''
+	if stream.is_stream(path):
+		info = parse_probe(stream.FrameFolder(path).source["probe"], path)
+		info.has_audio = False
+		return info
 	out = subprocess.run(
 		["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)],
 		check=True, capture_output=True, text=True).stdout
-	data = json.loads(out)
+	return parse_probe(json.loads(out), path)
+
+
+def parse_probe(data, path):
+	''' the VideoInfo in ffprobe's JSON for `path`. '''
 	streams = data.get("streams", [])
 	video = next((s for s in streams if s.get("codec_type") == "video"), None)
 	if video is None:
@@ -78,9 +89,20 @@ def fit_size(width, height, short_side=None, max_area=None, multiple=16):
 	return w, h
 
 
-def read_frames(path, size, fps=None, start=None, duration=None):
+def request_frames(path, size, fps=None, start=None, duration=None, rate=None, total=None):
+	''' tell the sender of a frame folder what `read_frames` will want, so it can start sending
+	while the models load. Nothing to do for a video file. '''
+	if stream.is_stream(path):
+		stream.FrameFolder(path).request(size, fps, start, duration, rate, total)
+
+
+def read_frames(path, size, fps=None, start=None, duration=None, stop=None):
 	''' yield RGB uint8 frames of exactly `size` (w, h): scaled to cover, then centre-cropped.
-	`fps` resamples the video to that frame rate. '''
+	`fps` resamples the video to that frame rate. A frame folder has them ready (see
+	`request_frames`); waiting for its next frame ends once `stop()` is true. '''
+	if stream.is_stream(path):
+		yield from stream.FrameFolder(path).frames(size, stop)
+		return
 	w, h = size
 	cmd = ["ffmpeg", "-v", "error", "-nostdin"]
 	if start:
@@ -203,18 +225,28 @@ class Workdir:
 	Each run also encodes the frames it adds into an mp4 segment as it goes (`segment`), so
 	the video is the segments joined without re-encoding (`segment_files`). A segment counts
 	once it is closed cleanly; one cut off by a killed run is deleted and its frames encoded
-	again from the saved images. '''
+	again from the saved images.
 
-	def __init__(self, output, signature, restart=False):
+	With `upscale` (a string naming the size and model) there is a second set of images, the
+	upscaled ones; `upscaled` counts them. Normally `add` makes each with `upscaler` along with
+	its frame, and the segments hold those. With `defer` they are made after the last frame, and
+	the segments hold the working size. state.json's "output" says which folder holds the
+	finished frames and how many there are, for whoever is collecting them. '''
+
+	def __init__(self, output, signature, restart=False, upscale=None, defer=False):
 		self.path = pathlib.Path(str(output) + ".work")
 		self.frames_dir = self.path / "frames"
+		self.upscaled_dir = self.path / "upscaled"
 		self.segments_dir = self.path / "segments"
 		self.state_file = self.path / "state.json"
 		if restart and self.path.exists():
 			shutil.rmtree(self.path)
 		self.frames_dir.mkdir(parents=True, exist_ok=True)
 		self.segments_dir.mkdir(exist_ok=True)
-		self.done = 0
+		self.upscale, self.defer, self.upscaler = upscale, defer, None
+		self.working_size = not upscale   # whether the finished frames are the working-size ones
+		self.segments_of = None if defer else upscale
+		self.done = self.upscaled = 0
 		self.segments = []   # closed segments, as {"start": first frame, "count": frames}
 		if self.state_file.exists():
 			state = json.loads(self.state_file.read_text())
@@ -224,30 +256,74 @@ class Workdir:
 					f"({state.get('signature')} vs {signature}). Use restart to discard them, "
 					"or choose another output name.")
 			self.done = int(state.get("done", 0))
-			self.segments = state.get("segments", [])
+			if state.get("segments_of") == self.segments_of:
+				self.segments = state.get("segments", [])
+			if state.get("upscale") == upscale:
+				self.upscaled = min(state.get("upscaled", 0), self.done)
+		if not self.upscaled and self.upscaled_dir.exists():
+			shutil.rmtree(self.upscaled_dir)
 		self.signature = signature
 		closed = {self.segment_path(s["start"]) for s in self.segments}
 		for path in self.segments_dir.glob("*.mp4"):
 			if path not in closed:
 				path.unlink()
+		if self.state_file.exists():
+			self.commit(self.done)
 
 	def frame_path(self, index):
 		return self.frames_dir / f"{index:07d}.png"
 
-	def save(self, index, frame):
-		cv2.imwrite(str(self.frame_path(index)), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR),
-			[cv2.IMWRITE_PNG_COMPRESSION, 3])
+	def _save(self, path, frame):
+		cv2.imwrite(str(path), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 3])
 
-	def load(self, index):
-		image = cv2.imread(str(self.frame_path(index)), cv2.IMREAD_COLOR)
+	def _load(self, path):
+		image = cv2.imread(str(path), cv2.IMREAD_COLOR)
 		if image is None:
-			raise FileNotFoundError(self.frame_path(index))
+			raise FileNotFoundError(path)
 		return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
-	def commit(self, done):
+	def save(self, index, frame):
+		self._save(self.frame_path(index), frame)
+
+	def load(self, index):
+		return self._load(self.frame_path(index))
+
+	def upscaled_path(self, index):
+		return self.upscaled_dir / f"{index:07d}.png"
+
+	def load_upscaled(self, index):
+		return self._load(self.upscaled_path(index))
+
+	def add(self, index, frame):
+		''' save a frame, and its upscaled version if there is an `upscaler`; returns the one that
+		goes into the video. '''
+		self.save(index, frame)
+		return self.enlarge(index, frame) if self.upscaler else frame
+
+	def enlarge(self, index, frame):
+		large = self.upscaler(frame)
+		self.upscaled_dir.mkdir(exist_ok=True)
+		self._save(self.upscaled_path(index), large)
+		return large
+
+	def commit_added(self, done):
+		''' commit frames saved with `add`. '''
+		self.commit(done, upscaled=done if self.upscaler else None)
+
+	def catch_up(self):
+		''' upscale the finished frames that have not been yet, yielding after each. '''
+		for index in range(self.upscaled, self.done):
+			self.enlarge(index, self.load(index))
+			self.commit(self.done, upscaled=index + 1)
+			yield index
+
+	def commit(self, done, upscaled=None):
 		self.done = done
+		self.upscaled = self.upscaled if upscaled is None else upscaled
+		output = {"folder": "frames", "done": done} if self.working_size else {"folder": "upscaled", "done": self.upscaled}
 		tmp = self.state_file.with_suffix(".tmp")
-		tmp.write_text(json.dumps({"signature": self.signature, "done": done, "segments": self.segments}))
+		tmp.write_text(json.dumps({"signature": self.signature, "done": done, "segments": self.segments,
+			"segments_of": self.segments_of, "upscale": self.upscale, "upscaled": self.upscaled, "output": output}))
 		tmp.replace(self.state_file)
 
 	def segment_path(self, start):
@@ -264,7 +340,7 @@ class Workdir:
 		def fill(start, end):
 			encoder = Encoder(self.segment_path(start), fps)
 			for index in range(start, end):
-				encoder.write(self.load(index))
+				encoder.write(self.load(index) if self.segments_of is None else self.load_upscaled(index))
 			return {"start": start, "count": encoder.close()}
 
 		cursor, segments = 0, []

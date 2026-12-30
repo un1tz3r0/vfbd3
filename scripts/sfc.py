@@ -3,7 +3,8 @@
 Render vfbd3 jobs on an SF Compute Autoresearch H100, billed by the minute, from this machine.
 
 	scripts/sfc.py render frame in.mp4 out.mp4 --trial -- --prompt "murakami mural" --fast lightning
-	scripts/sfc.py render vace in.mp4 out.mp4 -- --prompt "a colorful mural" --upscale 720
+	scripts/sfc.py render vace in.mp4 out.mp4 -- --prompt "a colorful mural"
+	scripts/sfc.py render frame in.mp4 out.mp4 --stream -- --prompt "a colorful mural"
 	scripts/sfc.py attach out          # follow a run started with --detach, or one whose client died
 	scripts/sfc.py fetch out           # download a finished run's video (wakes the node)
 	scripts/sfc.py status              # the node's state and rate; never wakes it
@@ -16,6 +17,8 @@ onto its disk, which keeps them while the node is stopped, so later runs start i
 The input is uploaded once (by content hash); the run's log and preview come back as it goes,
 the video when it ends, and then the node is stopped. Ctrl-C once stops after the frame in
 progress and still downloads what was made, twice stops at once, three times stops waiting.
+With `--stream` the frames travel instead of the files: they are sent as vfbd3 needs them and come
+back as they are made, for input of any size (see scripts/README-sfc.md).
 `--trial` renders the first seconds without --upscale, to judge the settings cheaply; its
 output is `<name>.trial.mp4`. Running the same output name again resumes it on the node.
 
@@ -27,18 +30,25 @@ import argparse
 import asyncio
 import base64
 import dataclasses
+import gzip
 import hashlib
 import json
 import os
 import pathlib
 import re
+import secrets
 import shlex
+import shutil
 import signal
 import sys
+import tarfile
+import io
 import time
 
 import aiohttp
 from yarl import URL
+
+import sfc_stream
 
 API = URL(os.environ.get("SFC_API", "https://autoresearch.sfcompute.com/preview"))
 REPO = "un1tz3r0/vfbd3"
@@ -95,13 +105,21 @@ class Client:
 
 
 def rate_per_min(state):
-	''' the node's price per minute, from rate.node_per_min ("$0.0594/min" or a number). '''
+	''' the node's price per minute, from rate.node_per_min ("$0.066/min" or a number). '''
 	value = (state.get("rate") or {}).get("node_per_min")
 	match = re.search(r"\d+(?:\.\d+)?", str(value or ""))
 	return float(match.group()) if match else None
 
 
 class Interrupted(RuntimeError):
+	pass
+
+
+class NoNode(RuntimeError):
+	pass
+
+
+class BadInput(RuntimeError):
 	pass
 
 
@@ -118,25 +136,34 @@ class Node:
 		try:
 			return await self.client.call("GET", self.path)
 		except ApiError as e:
-			if e.status == 404:
+			# a missing node is a 422 "refused: no node named ...", like other refusals: match its words
+			if e.status == 404 or (e.status == 422 and "no node named" in str(e)):
 				return None
 			raise
 
-	async def ensure(self):
-		''' create or wake the node, and wait until it is running. '''
+	async def ensure(self, create=False):
+		''' wake the node, or with `create` make it if there is none, and wait until it is running. '''
 		mission = self.client.mission
 		state = await self.state()
 		if state is None:
+			if not create:
+				raise NoNode(f"no node named {self.name}, so it holds no runs; `render` creates it")
 			self.emit("status", f"creating {self.chip} node {self.name}")
 			state = await self.client.call("POST", "nodes", {"name": self.name, "chip": self.chip,
 				"image": self.image, "mission": mission, "max_wait": "2h"})
+		woken = None
 		while not str((state or {}).get("status", "")).startswith("running"):
 			status = str((state or {}).get("status", "starting"))
 			if "no restorable" in status or (state or {}).get("disk") == "lost":
 				raise RuntimeError(f"node {self.name} cannot start: {status}; delete it and run again")
 			if self.control and self.control.count:
 				raise Interrupted(f"interrupted while node {self.name} was {status}")
-			if status == "stopped":
+			if status.startswith("stopped"):   # "stopped (disk intact)", "stopped (disk snapshotted)"
+				if woken and time.monotonic() - woken < 60:   # it takes a moment to show
+					await asyncio.sleep(5)
+					state = await self.state()
+					continue
+				woken = time.monotonic()
 				self.emit("status", f"waking {self.name}")
 				await self.client.call("POST", f"{self.path}/commands", {"command": "true", "detach": True,
 					"mission": mission, "max_wait": "2h"})
@@ -236,12 +263,35 @@ class Control:
 
 
 @dataclasses.dataclass
+class Streaming:
+	''' how to stream the frames; the limits are for the input frames waiting on the node. '''
+	format: str = "jpeg"
+	max_frames: int | None = None
+	max_bytes: int | None = None
+
+
+def byte_size(text):
+	''' "500M" or "2G" as bytes. '''
+	match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?", text.strip(), re.IGNORECASE)
+	if not match or not float(match[1]):
+		raise argparse.ArgumentTypeError(f"{text!r} is not a size such as 500M or 2G")
+	return int(float(match[1]) * 1024 ** " KMGT".index(match[2].upper() or " "))
+
+
+def positive(text):
+	if not text.isdigit() or not int(text):
+		raise argparse.ArgumentTypeError(f"{text!r} is not a number of frames")
+	return int(text)
+
+
+@dataclasses.dataclass
 class Job:
 	engine: str
 	input: str
 	output: pathlib.Path
 	args: list
 	trial: float | None = None
+	stream: "Streaming | None" = None
 
 	@property
 	def name(self):
@@ -278,14 +328,29 @@ async def resolve_ref(ref):
 		return ref
 
 
+def local_package():
+	''' this checkout's vfbd3 as a source archive, the same bytes for the same files. '''
+	root, buffer = HERE.parent, io.BytesIO()
+	with tarfile.open(fileobj=buffer, mode="w") as tar:
+		for path in [root / "pyproject.toml", root / "README.md", *sorted((root / "vfbd3").glob("*.py"))]:
+			entry = tarfile.TarInfo(f"vfbd3-local/{path.relative_to(root)}")
+			entry.size = path.stat().st_size
+			tar.addfile(entry, io.BytesIO(path.read_bytes()))
+	return gzip.compress(buffer.getvalue(), mtime=0)
+
+
 async def prepare(node, ref):
 	''' the node helper, and vfbd3 at `ref` unless that commit is what is installed. '''
-	await node.ensure()
+	await node.ensure(create=True)
 	await node.write("~/.sfc/sfc_node.py", (HERE / "sfc_node.py").read_bytes(), executable=True)
-	sha = await resolve_ref(ref)
+	package = local_package() if ref == "local" else None
+	sha = f"local-{hashlib.sha256(package).hexdigest()[:12]}" if package else await resolve_ref(ref)
 	if (await node.sh("cat ~/.sfc/installed 2>/dev/null"))[1].strip() == sha:
 		return sha
 	url = f"https://github.com/{REPO}/archive/{sha}.tar.gz"
+	if package:
+		await node.write(f"~/.sfc/{sha}.tar.gz", package)
+		url = f"file://{node.home}/.sfc/{sha}.tar.gz"
 	pip = "python3 -m pip install --break-system-packages --no-warn-script-location"
 	script = (f"{pip} 'vfbd3[{EXTRAS}] @ {url}' && {pip} --no-deps --force-reinstall 'vfbd3 @ {url}'"
 		f" && echo {sha} > ~/.sfc/installed")
@@ -297,6 +362,23 @@ async def prepare(node, ref):
 	return sha
 
 
+def check_input(source, stream=False):
+	''' refuse an input that cannot be used, before the node starts billing. '''
+	if stream and not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+		raise BadInput("--stream needs ffmpeg and ffprobe on this machine")
+	if re.match(r"https?://", source):
+		if stream:
+			raise BadInput("--stream needs a local file; the node downloads a URL by itself, without --stream")
+		return
+	if not (path := pathlib.Path(source)).is_file():
+		raise BadInput(f"no input file {source}")
+	if stream:
+		return
+	if (size := path.stat().st_size) > MAX_UPLOAD:
+		raise BadInput(f"{source} is {size / 2**20:.0f} MiB; uploads stop at {MAX_UPLOAD >> 20} MiB. Use --stream, "
+			"re-encode it smaller, or cut the part you want, e.g. ffmpeg -ss START -t SECONDS -i IN -vf scale=-2:720 -crf 18 OUT")
+
+
 async def upload_input(node, source):
 	''' the input on the node, uploaded once per content hash; a URL is fetched by the node. '''
 	if re.match(r"https?://", source):
@@ -306,9 +388,6 @@ async def upload_input(node, source):
 		if code:
 			raise RuntimeError(f"download failed: {err}")
 		return f"{node.home}/{out.strip().splitlines()[-1]}"
-	if (size := pathlib.Path(source).stat().st_size) > MAX_UPLOAD:
-		raise RuntimeError(f"{source} is {size >> 20} MiB; uploads stop at {MAX_UPLOAD >> 20} MiB. Cut the part you "
-			"want and scale it to the working size first, e.g. ffmpeg -ss START -i IN -t SECONDS -vf scale=-2:720 OUT")
 	data = pathlib.Path(source).read_bytes()
 	remote = f"inputs/{hashlib.sha256(data).hexdigest()[:16]}{pathlib.Path(source).suffix}"
 	if (await node.sh(f"test -s {remote}"))[0]:
@@ -393,27 +472,34 @@ async def collect(node, name, output, local):
 
 async def render(node, job, control, ref="main", keep=False, detach=False, hf_token=None):
 	''' the whole round trip for one job; returns the local video, or None. '''
+	check_input(job.input, bool(job.stream))
 	node.control = control
 	await node.client.open_mission()
 	try:
 		sha = await prepare(node, ref)
-		source = await upload_input(node, job.input)
 		folder = f"{node.home}/runs/{job.name}"
+		if job.stream:
+			source, streaming = await prepare_stream(node, job, folder)
+		else:
+			source, streaming = await upload_input(node, job.input), None
 		args = job.vfbd3_args()
 		preview = None
 		if job.engine == "frame":   # its preview image, in the run folder whatever --preview asked for
-			if "--preview" not in args:
+			if "--preview" not in args and not job.stream:   # a stream shows input and output side by side
 				args += ["--preview", "preview.jpg"]
+		if "--preview" in args:
 			i = args.index("--preview") + 1
 			preview = args[i] = f"{folder}/{pathlib.PurePath(args[i]).name}"
 		meta = {"engine": job.engine, "input": job.input, "output": job.local_output.name, "args": args,
-			"preview": preview, "vfbd3": sha, "started": time.time()}
+			"preview": preview, "stream": streaming, "vfbd3": sha, "started": time.time()}
 		command = ["python3", "-u", "-m", "vfbd3.cli", job.engine, source, f"{folder}/{job.local_output.name}", *args]
 		env = {"TQDM_MININTERVAL": "5", **({"HF_TOKEN": hf_token} if hf_token else {})}
 		node.emit("status", f"rendering {job.name}: vfbd3 {job.engine} {shlex.join(args)}")
 		if control.count:
 			raise Interrupted("interrupted before the render started")
 		await start(node, job.name, command, env, meta)
+		if job.stream:
+			return await stream(node, job.name, meta, job.local_output, control, detach)
 		if detach:
 			node.emit("status", f"detached; the node stops itself when the run ends. Follow it with: sfc.py attach {job.name}")
 			return None
@@ -430,13 +516,86 @@ async def attach(node, name, output, control, keep=False):
 	node.control = control
 	await node.ensure()
 	try:
+		meta = json.loads((await node.sh(f"cat runs/{name}/run.json", check=True))[1])
+		output = output or pathlib.Path(meta["output"])
+		if meta.get("stream"):
+			check_input(meta["stream"]["input"], True)
+			return await stream(node, name, meta, output, control)
 		code = await follow(node, name, control)
 		if code is None:
 			return None
-		meta = json.loads((await node.sh(f"cat runs/{name}/run.json", check=True))[1])
-		return await collect(node, name, meta["output"], output or pathlib.Path(meta["output"]))
+		return await collect(node, name, meta["output"], output)
 	finally:
 		await finish(node, keep)
+
+
+async def prepare_stream(node, job, folder):
+	''' the frame folder vfbd3 will read, and what `stream` needs to know. Frames of the same
+	input kept from an earlier run are used again; those of another input are deleted. '''
+	options, path = job.stream, pathlib.Path(job.input).resolve()
+	stat = path.stat()
+	with open(path, "rb") as f:
+		identity = hashlib.sha256(f.read(1 << 20) + f"{stat.st_size} {options.format}".encode()).hexdigest()[:16]
+	source = f"{folder}/input-{identity}"
+	quoted = shlex.quote(folder)
+	await node.sh(f"mkdir -p {shlex.quote(source)} && rm -f {quoted}/exit {quoted}/claimed {quoted}/bridge.json && "
+		f"find {quoted} -maxdepth 1 -name 'input-*' ! -name input-{identity} -exec rm -rf {{}} +", check=True)
+	limited = bool(options.max_frames or options.max_bytes)
+	await node.write(f"{source}/source.json", json.dumps({"probe": sfc_stream.probe(path), "run": secrets.token_hex(8),
+		"keep": not limited, "suffix": sfc_stream.SUFFIX[options.format]}).encode())
+	await node.write(f"{folder}/token", secrets.token_urlsafe(32).encode())
+	await node.write("~/.sfc/sfc_bridge.py", (HERE / "sfc_bridge.py").read_bytes(), executable=True)
+	return source, {"source": source, "input": str(path), **dataclasses.asdict(options)}
+
+
+async def connect_bridge(node, name):
+	''' (url, token) of the run's bridge, started if it is not running. '''
+	folder = f"runs/{name}"
+	look = f"cat {folder}/bridge.json && kill -0 $(python3 -c 'import json; print(json.load(open(\"{folder}/bridge.json\"))[\"pid\"])')"
+	code, out, _ = await node.sh(look)
+	if code:
+		meta = json.loads((await node.sh(f"cat {folder}/run.json", check=True))[1])
+		await node.sh(f"rm -f {folder}/bridge.json; python3 -c 'import aiohttp, cv2' || "
+			"python3 -m pip install --break-system-packages -q aiohttp opencv-python-headless", timeout=300, check=True)
+		await node.launch(f"cd \"$HOME/{folder}\" && exec python3 -u ~/.sfc/sfc_bridge.py . {shlex.quote(meta['stream']['source'])}"
+			" >> bridge.log 2>&1")
+		for _ in range(30):
+			await asyncio.sleep(1)
+			code, out, _ = await node.sh(look)
+			if not code:
+				break
+		else:
+			raise RuntimeError(f"the stream bridge did not start: {(await node.sh(f'tail -c 2000 {folder}/bridge.log'))[1]}")
+	url = (await node.client.call("POST", f"{node.path}/endpoints", {"port": json.loads(out)["port"]}))["url"]
+	return url, (await node.sh(f"cat {folder}/token", check=True))[1].strip()
+
+
+async def stream(node, name, meta, output, control, detach=False):
+	''' send the input and collect the output of a streamed run, following its log meanwhile;
+	returns the local video, or None. With `detach`, only until all of the input is sent. '''
+	options = meta["stream"]
+	link = sfc_stream.Stream(lambda: connect_bridge(node, name), options["input"], pathlib.Path(output), options["format"],
+		node.emit, options["max_frames"], options["max_bytes"], previews=not meta.get("preview"))
+	frames = asyncio.create_task(link.run(collect=not detach))
+	log = asyncio.create_task(follow(node, name, control, max_side=960 if meta.get("preview") else 0))
+	try:
+		done, _ = await asyncio.wait([frames, log], return_when=asyncio.FIRST_COMPLETED)
+		if frames in done and detach:
+			frames.result()
+			node.emit("status", f"detached; the node stops itself when the run ends. Collect it with: sfc.py attach {name}")
+			return None
+		if frames in done and frames.exception():
+			raise frames.exception()   # vfbd3 is left to finish what it has; `attach` collects it
+		if (code := await log) is None:
+			return None
+		node.emit("status", f"vfbd3 exited with {code}")
+		result = await frames
+		await node.sh(f"touch runs/{name}/claimed")
+		return result
+	finally:
+		for task in (frames, log):
+			task.cancel()
+		await asyncio.gather(frames, log, return_exceptions=True)
 
 
 # ---------------------------------------------------------------- terminal
@@ -446,10 +605,14 @@ class Terminal:
 
 	def __init__(self, preview_file=None):
 		self.preview_file = preview_file
+		self.reported = time.monotonic()
 
 	def __call__(self, kind, value):
 		if kind == "status":
 			print(f"\x1b[2m[sfc]\x1b[0m {value}", file=sys.stderr, flush=True)
+		elif kind == "frames" and time.monotonic() - self.reported > 10:
+			self.reported = time.monotonic()
+			self("status", "frames: {sent} of {total} sent, {done} rendered, {returned} back".format(**value))
 		elif kind == "log":
 			sys.stdout.write(value)
 			sys.stdout.flush()
@@ -478,7 +641,8 @@ async def cli(args, vfbd3_args):
 			except NotImplementedError:
 				pass
 		if args.action == "render":
-			job = Job(args.engine, args.input, pathlib.Path(args.output), vfbd3_args, args.trial)
+			streaming = Streaming(args.frame_format, args.buffer_frames, args.buffer_size) if args.stream else None
+			job = Job(args.engine, args.input, pathlib.Path(args.output), vfbd3_args, args.trial, streaming)
 			if emit.preview_file is None:
 				emit.preview_file = job.local_output.with_name(f"{job.local_output.stem}.preview.jpg")
 			result = await render(node, job, control, args.ref, args.keep, args.detach, os.environ.get("HF_TOKEN"))
@@ -491,6 +655,8 @@ async def cli(args, vfbd3_args):
 			await node.ensure()
 			try:
 				meta = json.loads((await node.sh(f"cat runs/{args.run}/run.json", check=True))[1])
+				if meta.get("stream"):
+					raise BadInput(f"{args.run} was streamed; collect it with: sfc.py attach {args.run}")
 				result = await collect(node, args.run, meta["output"], args.output or pathlib.Path(meta["output"]))
 			finally:
 				await finish(node)
@@ -511,7 +677,7 @@ async def cli(args, vfbd3_args):
 def main():
 	try:
 		parse_and_run()
-	except Interrupted as e:
+	except (Interrupted, NoNode, BadInput) as e:
 		sys.exit(f"[sfc] {e}")
 
 
@@ -531,7 +697,14 @@ def parse_and_run():
 	p.add_argument("output", help="local file the video is downloaded to")
 	p.add_argument("--trial", nargs="?", type=float, const=2.0, default=None, metavar="SECONDS",
 		help="render only the first SECONDS (default 2) without --upscale, to <output>.trial.mp4")
-	p.add_argument("--ref", default="main", help="vfbd3 branch, tag or commit to install on the node (default main)")
+	p.add_argument("--ref", default="main", help="vfbd3 branch, tag or commit to install on the node "
+		"(default main), or `local` for this checkout as it is")
+	p.add_argument("--stream", action="store_true", help="send the input frame by frame and get the output the same way")
+	p.add_argument("--buffer-frames", type=positive, metavar="N",
+		help="with --stream: pause sending while N input frames wait on the node, and delete them there once used")
+	p.add_argument("--buffer-size", type=byte_size, metavar="SIZE", help="the same, for a size such as 500M or 2G; both can be given")
+	p.add_argument("--frame-format", choices=["jpeg", "png"], default="jpeg",
+		help="with --stream: how frames travel, jpeg (default) or lossless png, several times bigger")
 	p.add_argument("--keep", action="store_true", help="leave the node running afterwards (it idles out in 15 min)")
 	p.add_argument("--detach", action="store_true", help="start the run and return; the node stops itself when it ends")
 	p.add_argument("--preview-out", type=pathlib.Path, help="where the live preview goes (default <output>.preview.jpg)")
@@ -549,6 +722,8 @@ def parse_and_run():
 	p.add_argument("--port", type=int, default=8765)
 	p.add_argument("--ref", default="main")
 	args = parser.parse_args(argv)
+	if args.action == "render" and not args.stream and (args.buffer_frames or args.buffer_size or args.frame_format != "jpeg"):
+		parser.error("--buffer-frames, --buffer-size and --frame-format need --stream")
 	sys.exit(asyncio.run(cli(args, vfbd3_args)))
 
 

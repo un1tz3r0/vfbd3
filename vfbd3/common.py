@@ -7,6 +7,8 @@ import gc
 import signal
 import threading
 
+from tqdm import tqdm
+
 from . import video
 
 
@@ -107,24 +109,49 @@ class Interrupts:
 			signal.signal(signal.SIGINT, self.previous)
 
 
-def finish(work, output, fps, audio_from=None, audio_start=None, upscale_to=None, upscale_model=None, crf=video.CRF,
-		complete=True):
-	''' write `output` from the work directory: its segments joined as they are or, once the
-	run is `complete` and `upscale_to` is asked for, every frame upscaled and encoded again. A
-	run that stopped early is written at working size. '''
+def workdir(output, signature, cfg):
+	''' the Workdir for a run with `cfg`. '''
+	label = f"{cfg.upscale} {cfg.upscale_model or 'default'}" if cfg.upscale else None
+	return video.Workdir(output, signature, restart=cfg.restart, upscale=label, defer=cfg.defer_upscale)
+
+
+def load_upscaler(work, cfg):
+	from .upscale import Upscaler
+	upscaler = Upscaler(cfg.upscale_model) if cfg.upscale_model else Upscaler()
+	work.upscaler = lambda frame: upscaler(frame, short_side=cfg.upscale)
+
+
+def upscale_as_we_go(work, cfg):
+	''' unless it is deferred, load the upscaler `work.add` uses, and upscale what an earlier run
+	left at working size. '''
+	if cfg.upscale and not cfg.defer_upscale:
+		load_upscaler(work, cfg)
+		for _ in work.catch_up():
+			pass
+
+
+def finish(work, output, fps, cfg, audio_from=None, crf=video.CRF, complete=True):
+	''' write `output` from the work directory: its segments joined as they are or, for a
+	`complete` run with deferred upscaling, every frame upscaled and encoded again. A run with
+	deferred upscaling that stopped early is written at working size. '''
+	deferred, audio_start = cfg.upscale and cfg.defer_upscale, cfg.start
 	if not work.done:
 		print("no frames finished; nothing written")
 		return None
-	if upscale_to and complete:
-		from .upscale import Upscaler
-		upscaler = Upscaler(upscale_model) if upscale_model else Upscaler()
-		frames = (upscaler(f, short_side=upscale_to) for f in work.frames())
+	if deferred and complete:
+		load_upscaler(work, cfg)
+		for _ in tqdm(work.catch_up(), total=work.done, initial=work.upscaled, unit="frame", desc="upscaling"):
+			pass
+		frames = (work.load_upscaled(i) for i in range(work.done))
 		count = video.write_video(output, frames, fps, audio_from=audio_from, audio_start=audio_start, crf=crf)
 	else:
+		if deferred:
+			work.working_size = True
+			work.commit(work.done)
 		video.concat(work.segment_files(fps), output, audio_from=audio_from, audio_start=audio_start)
 		count = work.done
 	print(f"wrote {count} frames to {output}")
 	if not complete:
-		print(f"stopped early{' (written at working size; upscaled once complete)' if upscale_to else ''}: "
+		print(f"stopped early{' (written at working size; upscaled once complete)' if deferred else ''}: "
 			"run again with the same settings to continue")
 	return output

@@ -12,7 +12,7 @@ Two engines, same inputs and outputs:
 | Model | Wan 2.1 VACE (video diffusion) | SDXL, Flux or SD3 + ControlNet (image diffusion) |
 | Temporal consistency | from the model, across overlapping windows | motion-compensated feedback of the previous output |
 | Look | stable, coherent motion | trails, drift, flow smearing: the feedback-loop look |
-| Generates at | ~480p, 16 fps, then upscaled | 720p directly, input frame rate |
+| Generates at | ~480p, 16 fps | 720p directly, input frame rate |
 
 ## Colab
 
@@ -37,8 +37,12 @@ Each run also encodes its frames into an mp4 segment in `<output>.work/segments/
 made, and the output is those segments joined without re-encoding. Every segment starts on a
 keyframe, so the joins don't show and writing the output takes seconds. If a run is killed
 outright (a disconnect), its unfinished segment is discarded and those frames are encoded again
-from the saved images. A stopped run is written at working size; `--upscale` applies once the
-whole clip is done.
+from the saved images.
+
+Output is only upscaled if you ask for it with `--upscale SIZE`, e.g. `--upscale 1080`. Each frame
+is then enlarged as it is made, so a stopped run is written upscaled too. With `--defer-upscale` as
+well, it happens in a second pass once the whole clip is done, which needs less GPU
+memory while generating; a run stopped before that is written at working size.
 
 When a `frame` run stops cleanly it also saves what the loop carries from frame to frame
 (`loop.pkl`): the noise field, the smoothed motion, the flow-remap correspondence, the filters'
@@ -51,7 +55,7 @@ start afresh at the resume point.
 ```sh
 pip install "vfbd3[upscale,aux,flux,youtube] @ git+https://github.com/un1tz3r0/vfbd3"
 
-vfbd3 vace  in.mp4 out.mp4 --prompt "a colorful murakami mural" --upscale 720 --fast causvid
+vfbd3 vace  in.mp4 out.mp4 --prompt "a colorful murakami mural" --fast causvid
 vfbd3 frame in.mp4 out.mp4 --prompt "murakami mural" --denoise 0.5 --fast lcm --tiny-vae encoder
 vfbd3 frame in.mp4 out.mp4 --prompt "murakami mural" --feedthrough 1 --reference 1 --reference-adain 0.5 \
     --preview live.png --preview-panels input,flow,occlusion,output
@@ -206,7 +210,7 @@ be overridden, and `--lora` adds more LoRAs on top).
 | frame | `lcm` | LCM-LoRA SDXL, LCM scheduler | 8 |
 | frame | `lightning` | SDXL-Lightning 8-step LoRA, trailing Euler | 8 |
 | frame | `dmd2` | DMD2 4-step LoRA, LCM scheduler | 4 |
-| frame | `turbo` | SDXL-Turbo checkpoint; use `--short-side 512 --upscale 720` | 4 |
+| frame | `turbo` | SDXL-Turbo checkpoint; use `--short-side 512` | 4 |
 
 All of them run without classifier-free guidance, which halves the work per step again. In
 `frame`, `--steps` is the full schedule and a frame runs `steps * denoise` of it, so `turbo`

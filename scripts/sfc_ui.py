@@ -23,7 +23,7 @@ class Hub:
 
 	def __init__(self):
 		self.pages = set()
-		self.state = {"status": "", "log": "", "progress": {}, "node": {}, "preview": 0, "running": False}
+		self.state = {"status": "", "log": "", "progress": {}, "frames": {}, "node": {}, "preview": 0, "running": False}
 		self.preview = None
 		self.terminal = sfc.Terminal()
 
@@ -50,7 +50,9 @@ async def serve(client, node, args):
 		try:
 			output = pathlib.Path(spec["output"]).expanduser()
 			trial = float(spec["trial"]) if spec.get("trial") else None
-			item = sfc.Job(spec["engine"], spec["input"], output, shlex.split(spec.get("args", "")), trial)
+			streaming = sfc.Streaming(max_frames=sfc.positive(spec["buffer_frames"]) if spec.get("buffer_frames") else None,
+				max_bytes=sfc.byte_size(spec["buffer_size"]) if spec.get("buffer_size") else None) if spec.get("stream") else None
+			item = sfc.Job(spec["engine"], spec["input"], output, shlex.split(spec.get("args", "")), trial, streaming)
 			result = await sfc.render(node, item, job["control"], spec.get("ref") or args.ref, bool(spec.get("keep")),
 				hf_token=sfc.os.environ.get("HF_TOKEN"))
 			hub("result", str(result) if result else None)
@@ -88,6 +90,7 @@ async def serve(client, node, args):
 			raise web.HTTPConflict(text="a render is already running")
 		spec = await request.json()
 		hub.state["log"] = ""
+		hub.state["frames"] = {}
 		job["control"] = sfc.Control()
 		job["task"] = asyncio.create_task(run(spec))
 		return web.json_response({"started": True})
