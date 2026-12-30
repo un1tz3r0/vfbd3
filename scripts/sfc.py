@@ -105,6 +105,14 @@ class Interrupted(RuntimeError):
 	pass
 
 
+class NoNode(RuntimeError):
+	pass
+
+
+class BadInput(RuntimeError):
+	pass
+
+
 class Node:
 	def __init__(self, client, name, chip="h100-1", image="pytorch-2.13-cuda12.9", emit=print):
 		self.client, self.name, self.chip, self.image, self.emit = client, name, chip, image, emit
@@ -118,15 +126,18 @@ class Node:
 		try:
 			return await self.client.call("GET", self.path)
 		except ApiError as e:
-			if e.status == 404:
+			# a missing node is a 422 "refused: no node named ...", like other refusals: match its words
+			if e.status == 404 or (e.status == 422 and "no node named" in str(e)):
 				return None
 			raise
 
-	async def ensure(self):
-		''' create or wake the node, and wait until it is running. '''
+	async def ensure(self, create=False):
+		''' wake the node, or with `create` make it if there is none, and wait until it is running. '''
 		mission = self.client.mission
 		state = await self.state()
 		if state is None:
+			if not create:
+				raise NoNode(f"no node named {self.name}, so it holds no runs; `render` creates it")
 			self.emit("status", f"creating {self.chip} node {self.name}")
 			state = await self.client.call("POST", "nodes", {"name": self.name, "chip": self.chip,
 				"image": self.image, "mission": mission, "max_wait": "2h"})
@@ -280,7 +291,7 @@ async def resolve_ref(ref):
 
 async def prepare(node, ref):
 	''' the node helper, and vfbd3 at `ref` unless that commit is what is installed. '''
-	await node.ensure()
+	await node.ensure(create=True)
 	await node.write("~/.sfc/sfc_node.py", (HERE / "sfc_node.py").read_bytes(), executable=True)
 	sha = await resolve_ref(ref)
 	if (await node.sh("cat ~/.sfc/installed 2>/dev/null"))[1].strip() == sha:
@@ -297,6 +308,17 @@ async def prepare(node, ref):
 	return sha
 
 
+def check_input(source):
+	''' refuse a local input that is missing or too big to upload, before the node starts billing. '''
+	if re.match(r"https?://", source):
+		return
+	if not (path := pathlib.Path(source)).is_file():
+		raise BadInput(f"no input file {source}")
+	if (size := path.stat().st_size) > MAX_UPLOAD:
+		raise BadInput(f"{source} is {size / 2**20:.0f} MiB; uploads stop at {MAX_UPLOAD >> 20} MiB. Re-encode it smaller, "
+			"or cut the part you want, e.g. ffmpeg -ss START -t SECONDS -i IN -vf scale=-2:720 -crf 18 OUT")
+
+
 async def upload_input(node, source):
 	''' the input on the node, uploaded once per content hash; a URL is fetched by the node. '''
 	if re.match(r"https?://", source):
@@ -306,9 +328,6 @@ async def upload_input(node, source):
 		if code:
 			raise RuntimeError(f"download failed: {err}")
 		return f"{node.home}/{out.strip().splitlines()[-1]}"
-	if (size := pathlib.Path(source).stat().st_size) > MAX_UPLOAD:
-		raise RuntimeError(f"{source} is {size >> 20} MiB; uploads stop at {MAX_UPLOAD >> 20} MiB. Cut the part you "
-			"want and scale it to the working size first, e.g. ffmpeg -ss START -i IN -t SECONDS -vf scale=-2:720 OUT")
 	data = pathlib.Path(source).read_bytes()
 	remote = f"inputs/{hashlib.sha256(data).hexdigest()[:16]}{pathlib.Path(source).suffix}"
 	if (await node.sh(f"test -s {remote}"))[0]:
@@ -393,6 +412,7 @@ async def collect(node, name, output, local):
 
 async def render(node, job, control, ref="main", keep=False, detach=False, hf_token=None):
 	''' the whole round trip for one job; returns the local video, or None. '''
+	check_input(job.input)
 	node.control = control
 	await node.client.open_mission()
 	try:
@@ -511,7 +531,7 @@ async def cli(args, vfbd3_args):
 def main():
 	try:
 		parse_and_run()
-	except Interrupted as e:
+	except (Interrupted, NoNode, BadInput) as e:
 		sys.exit(f"[sfc] {e}")
 
 
